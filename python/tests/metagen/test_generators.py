@@ -613,12 +613,14 @@ def test_the_packages_own_model_regenerates_to_the_committed_files(tmp_path):
     assert result.returncode == 0, result.stdout + result.stderr
     for output in OWN_OUTPUT:
         assert _tree(tmp_path / output) == _tree(ROOT / output)
-    assert _tree(tmp_path / ".metaobjects" / ".gen-state") == _tree(
-        ROOT / ".metaobjects" / ".gen-state"
+    # The committed manifest only: gen also writes a skip fingerprint beside it, which is a
+    # local cache, never committed (.gitignore).
+    assert _tree(tmp_path / ".metaobjects" / ".gen-state" / ".hashes") == _tree(
+        ROOT / ".metaobjects" / ".gen-state" / ".hashes"
     )
 
 
 def test_the_packages_own_generated_files_verify_clean(tmp_path):
-    _own(tmp_path, *OWN_SOURCES, *OWN_OUTPUT, ".metaobjects/.gen-state")
+    _own(tmp_path, *OWN_SOURCES, *OWN_OUTPUT, ".metaobjects/.gen-state/.hashes")
     result = _run(tmp_path, "verify", "--codegen")
     assert result.returncode == 0, result.stdout + result.stderr

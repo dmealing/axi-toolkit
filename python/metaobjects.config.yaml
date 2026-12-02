@@ -6,7 +6,7 @@
 #
 # METAOBJECTS is the toolchain pin scripts/ci-local.sh carries; tests/metagen proves the
 # committed files are what a regeneration writes. The generated files are committed with
-# .metaobjects/.gen-state/.hashes.json, which is how a hand edit is told from output.
+# .metaobjects/.gen-state/.hashes/, which is how a hand edit is told from output.
 #
 # This is not the requirements ledger. That is metaobjects/, read by scripts/reqgen.py
 # and found by the `meta` CLI through .metaobjects/config.json; this file names a
