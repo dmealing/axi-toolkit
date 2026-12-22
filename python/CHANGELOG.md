@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.0.2](https://github.com/dmealing/axi-toolkit/compare/v1.0.1...v1.0.2) (2026-12-22)
+
+
+### Documentation
+
+* **python:** note sibling ports and shared conformance pack in README ([#58](https://github.com/dmealing/axi-toolkit/issues/58)) ([1afc917](https://github.com/dmealing/axi-toolkit/commit/1afc917b5f9693783f4d0d66b4f78846aba4813e))
+
 ## [1.0.1](https://github.com/dmealing/axi-toolkit/compare/v1.0.0...v1.0.1) (2026-10-29)
 
 
