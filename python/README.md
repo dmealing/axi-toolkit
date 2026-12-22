@@ -146,6 +146,9 @@ artifacts are committed and run under plain pytest on 3.9 upwards.
 Run these from this directory (`python/`); the leak scan, the commit-message guard and
 `ci-local.sh` serve the whole repository and live in its root `scripts/`.
 
+The TypeScript (`../ts/`) and Rust (`../rust/`) ports live beside this directory and share
+the repository-root `../conformance/` pack.
+
 ```sh
 scripts/dev-setup.sh      # creates .venv and installs .[dev] into it
 .venv/bin/pytest          # the whole suite; no credentials, no network
