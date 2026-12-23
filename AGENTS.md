@@ -475,7 +475,7 @@ scripts/ci-local.sh --only drift   # is the capture still what both tools' main 
 ```
 
 `scripts/ci-local.sh --only requirements` runs `list` and `check`, on every gate run;
-`ci.yml`'s `requirements` job calls it, though with GitHub Actions disabled that job runs
+`ci.yml`'s `requirements` job calls it, though with `ci.yml` disabled that job runs
 nowhere. It is separate from `test` because
 the metadata toolchain needs Python 3.11 while the test matrix goes down to 3.9 — the
 generator needs it, the generated checks never do, and that split is what keeps the
@@ -584,7 +584,7 @@ Four things about it are worth carrying forward:
 - **`node` is not everywhere, and a skip must not read as a pass.** The parity cases skip
   when `node` is off `PATH` — that machine is the entire reason the transcription exists —
   but `test_the_node_engine_is_available_under_ci` *fails* when `CI` is set, and `ci.yml`'s
-  `test` job installs node solely so the guarantee is verified there — with GitHub Actions
+  `test` job installs node solely so the guarantee is verified there — with `ci.yml`
   disabled that job runs nowhere, and `scripts/ci-local.sh` verifies it only where `node`
   is on `PATH`. Nothing
   in the package needs `node`; do not read that step as a dependency.
