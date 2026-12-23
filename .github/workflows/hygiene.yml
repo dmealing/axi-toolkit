@@ -1,4 +1,4 @@
-# The one check a pull request gets on a GitHub-hosted runner.
+# The pull request checks that read the pull request itself.
 #
 # The leak scan takes seconds and it is the gate that must run before a human
 # looks at a diff: this repository is public and it is built by reading two
@@ -6,18 +6,11 @@
 # token or a real entity name in a diff is the failure that matters. Everything
 # heavier — lint, the Python matrix, the requirements gate — runs through
 # `scripts/ci-local.sh`: the no-mistakes gate calls it on every change, and
-# `ci.yml` schedules it one section per job on `main` rather than on pull
-# requests, though GitHub Actions is currently disabled here so the workflow
-# itself runs nowhere.
+# `ci.yml` schedules it one section per job on pull requests and on `main`.
+# Keep this workflow to the one cheap job.
 #
-# That is not a reduction in rigour, and a thin-looking PR check should not be
-# read as one: every change goes through the local no-mistakes gate — review,
-# tests, lint, docs — before the PR exists. GitHub-hosted CI is not the primary
-# quality signal here. Keep this workflow to the one cheap job; adding the
-# matrix back would restore the duplicate-run waste it was split up to end.
-#
-# The two steps that read the pull request itself are the one exception to
-# that, and they are not coverage for their own sake: they check something
+# The two steps that read the pull request itself are not coverage for their
+# own sake: they check something
 # that exists ONLY on a pull request. A title and a body are in no checkout,
 # pass under no hook, and can be edited after every other check has run — so
 # `edited` is in the trigger list, and two separate guards depend on it
