@@ -475,7 +475,7 @@ scripts/ci-local.sh --only drift   # is the capture still what both tools' main 
 ```
 
 `scripts/ci-local.sh --only requirements` runs `list` and `check`, on every gate run;
-`ci.yml`'s `requirements` job calls it, though with GitHub Actions disabled that job runs
+`ci.yml`'s `requirements` job calls it, though with `ci.yml` disabled that job runs
 nowhere. It is separate from `test` because
 the metadata toolchain needs Python 3.11 while the test matrix goes down to 3.9 — the
 generator needs it, the generated checks never do, and that split is what keeps the
@@ -533,14 +533,13 @@ written and gated behind `release_created`, and it has fired: **`axi-toolkit` 0.
 through 0.4.1 went to PyPI from it**, wheel and sdist with attestations, through the
 trusted publisher and the `pypi` environment, with no long-lived token anywhere.
 
-**That is not how a release is published today.** GitHub Actions is disabled on this
-repository, so `release.yml` runs nowhere: release-please and the upload are both run
-locally, and the upload authenticates with a long-lived PyPI token rather than the
-trusted publisher. An upload made that way carries **no attestations** -- they are minted
-from the workflow's own identity, which a local run does not have -- and every release since 0.4.2
-is on PyPI without them. The job is left in place as the path publishing returns
-to if Actions is re-enabled; until then, do not describe a release as token-less or as
-attested.
+**That is how a release is published today, `v1.0.2` included.** GitHub Actions is enabled and
+`release.yml` runs on it (`ci.yml` is disabled): the upload authenticates over OIDC as the
+trusted publisher, carries attestations, and waits for the owner's approval on the `pypi`
+environment, which admits only `main`. A local `uv publish` with a long-lived PyPI token is the
+fallback only. An upload made that way carries **no attestations** -- they are minted from the
+workflow's own identity, which a local run does not have -- and releases 0.4.2 through 1.0.1
+are on PyPI without them.
 
 ### The commit-message guard, and what verifies its vendored parser
 
@@ -585,7 +584,7 @@ Four things about it are worth carrying forward:
 - **`node` is not everywhere, and a skip must not read as a pass.** The parity cases skip
   when `node` is off `PATH` — that machine is the entire reason the transcription exists —
   but `test_the_node_engine_is_available_under_ci` *fails* when `CI` is set, and `ci.yml`'s
-  `test` job installs node solely so the guarantee is verified there — with GitHub Actions
+  `test` job installs node solely so the guarantee is verified there — with `ci.yml`
   disabled that job runs nowhere, and `scripts/ci-local.sh` verifies it only where `node`
   is on `PATH`. Nothing
   in the package needs `node`; do not read that step as a dependency.

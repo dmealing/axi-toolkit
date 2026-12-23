@@ -119,12 +119,10 @@ jobs:
   # claiming the name, the `pypi` environment, the trusted publisher -- were
   # done. They are done and the job has fired.
   #
-  # It does not fire today. GitHub Actions is disabled on this repository, so
-  # nothing in this file runs: release-please and the upload are run locally,
-  # with a long-lived PyPI token, and an upload made that way carries no
-  # attestations. What follows describes this job when it runs, not how the
-  # current releases were published; the Release section of AGENTS.md owns the
-  # current state of publishing, not this comment.
+  # It runs on GitHub Actions (`ci.yml` is disabled; this workflow is not) and
+  # publishes with attestations over OIDC through the `pypi` environment, which
+  # requires the owner's approval and admits only `main`. A local `uv publish`
+  # with a PyPI token is the fallback, and attaches no attestations.
   publish:
     name: publish to PyPI
     needs: release-please
@@ -137,7 +135,7 @@ jobs:
       # The only credential this job involves: a short-lived OIDC token minted
       # for the run, which is also what the attestations are signed with. No
       # long-lived PyPI token is in this repository. One exists outside it, for
-      # the local upload that stands in while Actions is disabled.
+      # the fallback local upload.
       id-token: write
     steps:
       - uses: actions/checkout@v4
