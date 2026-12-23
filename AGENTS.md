@@ -97,7 +97,7 @@ several releases behind its published one. A contributor's clone must not be abl
 break the installation of the tool they are contributing to.
 
 **This is one pattern, not two.** `.github/workflows/ci.yml` already builds `.venv` and
-calls the tools by path out of it — its own comment says why: on a self-hosted runner
+calls the tools by path out of it, because on a developer's machine
 `~/.local/bin` is ahead on `PATH` and the user site is on the interpreter's path, so a
 bare `pytest` or `ruff` is whatever the machine happens to have. The script exists so
 the documented path is the path the checks prove, and so that a reader who does not
@@ -475,8 +475,7 @@ scripts/ci-local.sh --only drift   # is the capture still what both tools' main 
 ```
 
 `scripts/ci-local.sh --only requirements` runs `list` and `check`, on every gate run;
-`ci.yml`'s `requirements` job calls it, though with `ci.yml` disabled that job runs
-nowhere. It is separate from `test` because
+`ci.yml`'s `requirements` job calls it. It is separate from `test` because
 the metadata toolchain needs Python 3.11 while the test matrix goes down to 3.9 — the
 generator needs it, the generated checks never do, and that split is what keeps the
 package's own floor at 3.9.
@@ -534,7 +533,7 @@ through 0.4.1 went to PyPI from it**, wheel and sdist with attestations, through
 trusted publisher and the `pypi` environment, with no long-lived token anywhere.
 
 **That is how a release is published today, `v1.0.2` included.** GitHub Actions is enabled and
-`release.yml` runs on it (`ci.yml` is disabled): the upload authenticates over OIDC as the
+`release.yml` runs on it: the upload authenticates over OIDC as the
 trusted publisher, carries attestations, and waits for the owner's approval on the `pypi`
 environment, which admits only `main`. A local `uv publish` with a long-lived PyPI token is the
 fallback only. An upload made that way carries **no attestations** -- they are minted from the
@@ -584,9 +583,8 @@ Four things about it are worth carrying forward:
 - **`node` is not everywhere, and a skip must not read as a pass.** The parity cases skip
   when `node` is off `PATH` — that machine is the entire reason the transcription exists —
   but `test_the_node_engine_is_available_under_ci` *fails* when `CI` is set, and `ci.yml`'s
-  `test` job installs node solely so the guarantee is verified there — with `ci.yml`
-  disabled that job runs nowhere, and `scripts/ci-local.sh` verifies it only where `node`
-  is on `PATH`. Nothing
+  `test` job installs node solely so the guarantee is verified there;
+  `scripts/ci-local.sh` verifies it only where `node` is on `PATH`. Nothing
   in the package needs `node`; do not read that step as a dependency.
 
 ### Forcing a release when every landed commit is hidden
