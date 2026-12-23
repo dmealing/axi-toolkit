@@ -27,7 +27,7 @@ concurrency:
 
 jobs:
   leakcheck:
-    name: leak check
+    name: leak check (files)
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
