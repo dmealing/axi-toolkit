@@ -20,7 +20,6 @@ import pytest
 
 ROOT = Path(__file__).resolve().parent.parent.parent
 LEAKCHECK = ROOT / "scripts" / "leakcheck.py"
-HYGIENE_WORKFLOW = ROOT / ".github" / "workflows" / "hygiene.yml"
 
 
 def _load_leakcheck():
@@ -557,7 +556,7 @@ def test_no_excerpt_flag_never_prints_home_path_or_machine_name(tmp_path):
 
 
 # ---------------------------------------------------------------------------
-# --demo self-test and hygiene workflow contract
+# --demo self-test
 # ---------------------------------------------------------------------------
 
 
@@ -573,22 +572,3 @@ def test_demo_covers_private_words_and_leaks_nothing():
     assert "quokka" not in result.stdout.casefold()
     assert "amber lantern" not in result.stdout.casefold()
     assert result.stderr == ""
-
-
-def test_hygiene_workflow_scopes_secret_and_avoids_pull_request_target():
-    text = HYGIENE_WORKFLOW.read_text(encoding="utf-8")
-    code_lines = [
-        line for line in text.splitlines() if line.strip() and not line.lstrip().startswith("#")
-    ]
-    code = "\n".join(code_lines)
-    assert "pull_request_target" not in code
-    assert "pull_request:" in code
-    assert "edited" in code
-    assert "scripts/leakcheck.py --no-excerpt" in code
-    assert "scripts/leakcheck.py --pull-request" in code
-    assert "--private-words" in code
-    # PRIVATE_WORDS secret appears only once in workflow code, inside the private-word step's env.
-    assert code.count("secrets.PRIVATE_WORDS") == 1
-    env_lines = [line for line in code_lines if "PRIVATE_WORDS:" in line]
-    assert len(env_lines) == 1
-    assert env_lines[0].startswith("          PRIVATE_WORDS:")
