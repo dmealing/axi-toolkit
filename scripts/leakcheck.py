@@ -45,7 +45,11 @@ Usage:
   scripts/leakcheck.py --staged            scan the staged content of a commit
   scripts/leakcheck.py --commit-msg PATH   scan a commit message
   scripts/leakcheck.py --pull-request N    scan a pull request's title and body
+  scripts/leakcheck.py --pull-request N --private-words
+                                           scan a pull request against PRIVATE_WORDS (counts only;
+                                           one literal entry per line, # comments need their own line)
   scripts/leakcheck.py PATH [PATH...]      scan explicit files or directories
+  scripts/leakcheck.py --no-excerpt        omit matched excerpts (for public logs)
   scripts/leakcheck.py --demo              scan a synthetic dirty tree and expect failure
   scripts/leakcheck.py --rules             list the rules and what each one catches
 
@@ -65,12 +69,14 @@ from __future__ import annotations
 
 import argparse
 import base64
+import io
 import json
 import os
 import re
 import subprocess
 import sys
 import tempfile
+import unicodedata
 import urllib.parse
 from pathlib import Path
 
@@ -737,6 +743,316 @@ def check_pull_request(number, *, slug=None, root=".", stream=None):
     return 1 if findings else 0
 
 
+# ---------------------------------------------------------------------------
+# Private-word alarm for pull requests.
+#
+# Reads a newline-delimited list of plain words or phrases from the
+# PRIVATE_WORDS environment variable (never from an argument) and scans every
+# surface of a pull request: added/changed file contents and file names, commit
+# messages, branch name, title, and body.
+#
+# Because this check runs on a public GitHub Actions log, its output is limited
+# to match counts by place (for example "commit messages: 2"). No word, line,
+# file name, position, or hash may appear in normal output, errors, or
+# tracebacks.
+# ---------------------------------------------------------------------------
+
+PRIVATE_WORDS_ENV = "PRIVATE_WORDS"
+
+PRIVATE_WORD_PLACES = (
+    "file contents",
+    "file names",
+    "commit messages",
+    "branch name",
+    "title",
+    "body",
+)
+
+FORK_SKIP_MESSAGE = "private word check skipped: pull request from a fork"
+
+
+class _PrivateWordsError(Exception):
+    """Static, leak-free failure reason for private-word mode."""
+
+
+def _is_usable_private_entry(entry):
+    """Whether ``entry`` can be matched as a private word or phrase.
+
+    An entry must be non-empty, carry no control characters, and contain at
+    least one letter or digit. Entries that begin or end with punctuation (such
+    as ``/``, ``@``, or ``:``) are accepted; whole-word boundaries are applied
+    only on sides where the entry itself begins or ends with a letter or digit.
+    """
+    if not entry:
+        return False
+    if any(
+        ord(ch) < 0x20 or ord(ch) == 0x7F or unicodedata.category(ch).startswith("C")
+        for ch in entry
+    ):
+        return False
+    return any(ch.isalnum() for ch in entry)
+
+
+def parse_private_words(raw):
+    """Parse ``PRIVATE_WORDS`` text into ``(entries, unusable_count)``.
+
+    One entry per line; blank lines and lines starting with ``#`` are ignored.
+    Duplicate entries (case-insensitive) are collapsed while preserving order.
+    """
+    if raw is None:
+        return (), 0
+    raw = raw.lstrip("\ufeff")
+    entries = []
+    seen = set()
+    unusable = 0
+    for line in raw.splitlines():
+        if line.startswith("#"):
+            continue
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if not _is_usable_private_entry(stripped):
+            unusable += 1
+            continue
+        key = stripped.casefold()
+        if key not in seen:
+            seen.add(key)
+            entries.append(stripped)
+    return tuple(entries), unusable
+
+
+def _private_word_pattern(entry):
+    prefix = r"(?<![^\W_])" if entry[0].isalnum() else ""
+    suffix = r"(?![^\W_])" if entry[-1].isalnum() else ""
+    return f"{prefix}{re.escape(entry)}{suffix}"
+
+
+def compile_private_words(entries):
+    """Compile plain words or phrases into one case-insensitive regex.
+
+    Word boundaries treat letters and digits as word characters and separators
+    (including ``_``, ``-``, ``/``, and ``.``) as boundaries, and are required
+    only on a side where the entry itself begins or ends with a letter or digit.
+    """
+    if not entries:
+        return None
+    ordered = sorted(entries, key=len, reverse=True)
+    body = "|".join(_private_word_pattern(entry) for entry in ordered)
+    return re.compile(f"(?:{body})", re.IGNORECASE)
+
+
+def scan_private_words(
+    pattern,
+    *,
+    file_contents=(),
+    file_names=(),
+    commit_messages=(),
+    branch_name="",
+    title="",
+    body="",
+):
+    """Count whole-word matches of ``pattern`` in each pull request place."""
+    if pattern is None:
+        return dict.fromkeys(PRIVATE_WORD_PLACES, 0)
+
+    def _count_all(texts):
+        total = 0
+        for text in texts:
+            if text:
+                total += sum(1 for _ in pattern.finditer(text))
+        return total
+
+    return {
+        "file contents": _count_all(file_contents),
+        "file names": _count_all(file_names),
+        "commit messages": _count_all(commit_messages),
+        "branch name": _count_all((branch_name,)),
+        "title": _count_all((title,)),
+        "body": _count_all((body,)),
+    }
+
+
+def report_private_words(counts, *, stream=None):
+    """Print only match counts by place; never print words, lines, files, positions, or hashes."""
+    stream = sys.stdout if stream is None else stream
+    total = sum(counts.values())
+    if total == 0:
+        print("leakcheck: 0 private word matches", file=stream)
+        return 0
+    print("leakcheck: private word matches found", file=stream)
+    for place in PRIVATE_WORD_PLACES:
+        count = counts.get(place, 0)
+        if count:
+            print(f"  {place}: {count}", file=stream)
+    return 1
+
+
+def _is_fork_pull_request(data, *, slug):
+    """Whether ``data`` describes a pull request opened from a fork repository."""
+    head = data.get("head")
+    base = data.get("base")
+    head_repo = head.get("repo") if isinstance(head, dict) else None
+    base_repo = base.get("repo") if isinstance(base, dict) else None
+    base_full = (
+        (base_repo.get("full_name") if isinstance(base_repo, dict) else None) or slug or ""
+    ).strip()
+    if not base_full:
+        raise _PrivateWordsError("cannot determine pull request repository")
+    head_full = (
+        (head_repo.get("full_name") if isinstance(head_repo, dict) else None) or ""
+    ).strip()
+    return not head_full or head_full.casefold() != base_full.casefold()
+
+
+def _github_paginated(github, path, *, token, max_pages=50):
+    items = []
+    sep = "&" if "?" in path else "?"
+    for page in range(1, max_pages + 1):
+        batch = github.github_json(f"{path}{sep}per_page=100&page={page}", token=token)
+        if not isinstance(batch, list):
+            raise _PrivateWordsError("cannot read pull request data from GitHub")
+        items.extend(batch)
+        if len(batch) < 100:
+            break
+    return items
+
+
+def _fetch_pull_request_private_surfaces(github, number, *, data, slug, token):
+    """Collect commit messages, added/changed file names and contents, branch, title, and body."""
+    commits_data = _github_paginated(github, f"/repos/{slug}/pulls/{number}/commits", token=token)
+    expected_commits = data.get("commits")
+    if isinstance(expected_commits, int) and len(commits_data) < expected_commits:
+        raise _PrivateWordsError("cannot read all pull request commits from GitHub")
+    commit_messages = []
+    for item in commits_data:
+        if not isinstance(item, dict):
+            raise _PrivateWordsError("cannot read pull request commits from GitHub")
+        commit_obj = item.get("commit")
+        if not isinstance(commit_obj, dict) or not isinstance(commit_obj.get("message"), str):
+            raise _PrivateWordsError("cannot read pull request commits from GitHub")
+        commit_messages.append(commit_obj["message"])
+
+    files_data = _github_paginated(github, f"/repos/{slug}/pulls/{number}/files", token=token)
+    expected_files = data.get("changed_files")
+    if isinstance(expected_files, int) and len(files_data) < expected_files:
+        raise _PrivateWordsError("cannot read all pull request files from GitHub")
+    file_names = []
+    file_contents = []
+    for item in files_data:
+        if not isinstance(item, dict):
+            raise _PrivateWordsError("cannot read pull request files from GitHub")
+        status = (item.get("status") or "").lower()
+        if status == "removed":
+            continue
+        filename = item.get("filename")
+        if not isinstance(filename, str) or not filename:
+            raise _PrivateWordsError("cannot read pull request files from GitHub")
+        file_names.append(filename)
+        if not _readable(filename):
+            continue
+        blob_sha = item.get("sha")
+        if not isinstance(blob_sha, str) or not blob_sha:
+            raise _PrivateWordsError("cannot read pull request file contents from GitHub")
+        blob = github.github_json(f"/repos/{slug}/git/blobs/{blob_sha}", token=token)
+        if not isinstance(blob, dict):
+            raise _PrivateWordsError("cannot read pull request file contents from GitHub")
+        encoding = blob.get("encoding")
+        raw_content = blob.get("content")
+        if encoding == "base64" and isinstance(raw_content, str):
+            text = _decode(base64.b64decode(raw_content))
+            if text is not None:
+                file_contents.append(text)
+        elif encoding == "utf-8" and isinstance(raw_content, str):
+            file_contents.append(raw_content)
+        elif raw_content == "":
+            file_contents.append("")
+        else:
+            raise _PrivateWordsError("cannot read pull request file contents from GitHub")
+
+    head = data.get("head")
+    branch_name = (head.get("ref") if isinstance(head, dict) else None) or ""
+    title = data.get("title") or ""
+    body = data.get("body") or ""
+    return {
+        "file_contents": file_contents,
+        "file_names": file_names,
+        "commit_messages": commit_messages,
+        "branch_name": branch_name,
+        "title": title,
+        "body": body,
+    }
+
+
+def _check_pull_request_private_words(number, *, slug=None, root=".", stream=None):
+    stream = sys.stdout if stream is None else stream
+    pr_number = str(number).strip()
+    if not pr_number.isdigit() or int(pr_number) <= 0:
+        raise _PrivateWordsError("invalid pull request number")
+
+    try:
+        github = _github_transport()
+        token = github.github_token()
+        slug = slug or github.repo_slug(root)
+    except Exception as exc:
+        raise _PrivateWordsError("cannot resolve GitHub credentials or repository") from exc
+    if not token:
+        raise _PrivateWordsError("no GitHub token available to read the pull request")
+    if not slug:
+        raise _PrivateWordsError("no repository name available to read the pull request")
+
+    try:
+        data = github.pull_request(pr_number, slug=slug, token=token)
+    except Exception as exc:
+        raise _PrivateWordsError("cannot read pull request from GitHub") from exc
+    if not isinstance(data, dict):
+        raise _PrivateWordsError("cannot read pull request from GitHub")
+
+    if _is_fork_pull_request(data, slug=slug):
+        print(FORK_SKIP_MESSAGE, file=stream)
+        return 0
+
+    raw_words = os.environ.get(PRIVATE_WORDS_ENV)
+    entries, unusable = parse_private_words(raw_words)
+    if unusable:
+        print(
+            f"leakcheck: {unusable} unusable line(s) in {PRIVATE_WORDS_ENV} (ignored)",
+            file=stream,
+        )
+    if not entries:
+        print("leakcheck: private word list is not available", file=stream)
+        return 1
+
+    pattern = compile_private_words(entries)
+    try:
+        surfaces = _fetch_pull_request_private_surfaces(
+            github, pr_number, data=data, slug=slug, token=token
+        )
+    except _PrivateWordsError:
+        raise
+    except Exception as exc:
+        raise _PrivateWordsError("cannot read pull request data from GitHub") from exc
+
+    counts = scan_private_words(pattern, **surfaces)
+    return report_private_words(counts, stream=stream)
+
+
+def check_pull_request_private_words(number, *, slug=None, root=".", stream=None):
+    """Scan a pull request against PRIVATE_WORDS without leaking details.
+
+    All exceptions are caught and turned into static messages so no word, line,
+    file name, position, hash, or traceback can ever reach a public log.
+    """
+    stream = sys.stdout if stream is None else stream
+    try:
+        return _check_pull_request_private_words(number, slug=slug, root=root, stream=stream)
+    except _PrivateWordsError as exc:
+        print(f"leakcheck: {exc}", file=stream)
+        return 1
+    except Exception:
+        print("leakcheck: private word check failed due to an internal error", file=stream)
+        return 1
+
+
 def _b64(payload):
     return base64.urlsafe_b64encode(json.dumps(payload).encode()).decode().rstrip("=")
 
@@ -897,11 +1213,59 @@ def run_demo():
             + ", ".join(sorted({finding.rule.name for finding in quiet}))
         )
         return 1
+    # Private-word mode, proven with made-up words across every place, ensuring
+    # punctuation-edged entries work, longer words do not match, and no listed
+    # word appears in the output.
+    demo_entries, demo_unusable = parse_private_words(
+        "# demo list\n\nquokka\namber lantern\n/banyan\n@fjord/\ncobalt:\n---\n"
+    )
+    if len(demo_entries) != 5 or demo_unusable != 1:
+        print("error: private word parser did not separate usable entries from unusable lines")
+        return 1
+    demo_pattern = compile_private_words(demo_entries)
+    demo_dirty = scan_private_words(
+        demo_pattern,
+        file_contents=("Spotted a QUOKKA at /BANYAN and user@fjord/repo.\n",),
+        file_names=("docs/quokka_notes.md",),
+        commit_messages=("feat: mention Amber Lantern and cobalt:8080\n",),
+        branch_name="feat/quokka-demo",
+        title="Add amber lantern note",
+        body="See @FJORD/notes and /banyan/data.",
+    )
+    missed_places = [place for place in PRIVATE_WORD_PLACES if demo_dirty.get(place, 0) < 1]
+    if missed_places:
+        print(f"error: private word scan missed {', '.join(missed_places)}")
+        return 1
+    demo_clean = scan_private_words(
+        demo_pattern,
+        file_contents=("quokkas and prequokka and /banyans and precobalt:8080\n",),
+        file_names=("docs/quokkas.md",),
+        commit_messages=("feat: discuss quokkas and amber lanterns\n",),
+        branch_name="feat/quokkas-demo",
+        title="Discuss quokkas",
+        body="No match in amber lanterns, /banyan2, or @fjords/.",
+    )
+    if sum(demo_clean.values()) != 0:
+        print("error: private word scan matched inside a longer word")
+        return 1
+    demo_report = io.StringIO()
+    demo_rc = report_private_words(demo_dirty, stream=demo_report)
+    rendered = demo_report.getvalue()
+    if demo_rc != 1:
+        print("error: private word report did not return exit code 1 on matches")
+        return 1
+    if any(word.casefold() in rendered.casefold() for word in demo_entries):
+        print("error: private word report printed a listed word")
+        return 1
     print(f"demo: every rule fired ({', '.join(triggered)}); the scanner is working")
     print(
         f"demo: a pull request leaking an absolute path was caught in all "
         f"{len(PULL_REQUEST_FIELDS)} fields, the warnings-summary line of "
         f"pasted pytest output included, and an ordinary one was left alone"
+    )
+    print(
+        f"demo: private word check matched all {len(PRIVATE_WORD_PLACES)} places, "
+        "ignored longer words, and printed counts only"
     )
     return 0
 
@@ -914,10 +1278,14 @@ def list_rules():
     print(f"allowances[{len(PATH_ALLOWANCES)}]{{path,rules}}:")
     for candidate, names in sorted(PATH_ALLOWANCES.items()):
         print(f"  {candidate},{'|'.join(sorted(names))}")
-    print("surfaces[3]{surface,how}:")
+    print("surfaces[4]{surface,how}:")
     print("  tracked files,--staged (pre-commit hook) and the whole-tree scan")
     print("  commit message,--commit-msg (commit-msg hook)")
     print("  pull request title and body,--pull-request N (hygiene.yml, on edited too)")
+    print(
+        "  pull request private words,"
+        "--pull-request N --private-words (reads PRIVATE_WORDS env; counts only)"
+    )
     print("help:")
     print(f"  Exempt one line from one rule with `{ALLOW_PREFIX}<rule>`")
     print("  A file that cannot carry a marker is exempted per rule in PATH_ALLOWANCES")
@@ -957,6 +1325,14 @@ def report(findings, *, scanned, label="tracked files", show_excerpt=True):
 
 
 def main(argv=None):
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    if any(arg.startswith("--private-words=") for arg in raw_argv):
+        print(
+            "leakcheck: --private-words takes no value; pass entries through PRIVATE_WORDS",
+            file=sys.stderr,
+        )
+        return 2
+
     parser = argparse.ArgumentParser(
         prog="leakcheck",
         description="Scan for installation-specific data that must not enter a public repository.",
@@ -970,12 +1346,40 @@ def main(argv=None):
         help="scan a pull request's title and body, read from GitHub",
     )
     parser.add_argument(
+        "--private-words",
+        action="store_true",
+        help=(
+            "scan a pull request against the PRIVATE_WORDS environment variable "
+            "(counts only; one literal entry per line, # comments need their own line; "
+            "requires --pull-request)"
+        ),
+    )
+    parser.add_argument(
+        "--no-excerpt",
+        action="store_true",
+        help="omit matched excerpts from file reports (for public logs)",
+    )
+    parser.add_argument(
         "--repo", metavar="OWNER/NAME", help="repository to ask about (default: origin)"
     )
     parser.add_argument("--demo", action="store_true", help="scan a synthetic dirty tree")
     parser.add_argument("--rules", action="store_true", help="list the rules and exit")
     parser.add_argument("--root", default=".", help="repository root (default: .)")
-    args = parser.parse_args(argv)
+    args = parser.parse_args(raw_argv)
+
+    if args.private_words:
+        if args.pull_request is None:
+            print("leakcheck: --private-words requires --pull-request N", file=sys.stderr)
+            return 2
+        if args.paths or args.staged or args.commit_msg or args.demo or args.rules:
+            print(
+                "leakcheck: --private-words accepts no paths or other scan modes",
+                file=sys.stderr,
+            )
+            return 2
+        return check_pull_request_private_words(args.pull_request, slug=args.repo, root=args.root)
+
+    show_excerpt = not args.no_excerpt
 
     if args.rules:
         return list_rules()
@@ -985,11 +1389,11 @@ def main(argv=None):
         return check_pull_request(args.pull_request, slug=args.repo, root=args.root)
     if args.commit_msg:
         findings = scan_commit_message(args.commit_msg)
-        report(findings, scanned=1, label="commit message")
+        report(findings, scanned=1, label="commit message", show_excerpt=show_excerpt)
         return 1 if findings else 0
     if args.staged:
         findings, scanned = scan_staged(args.root)
-        report(findings, scanned=scanned, label="staged files")
+        report(findings, scanned=scanned, label="staged files", show_excerpt=show_excerpt)
         return 1 if findings else 0
 
     if args.paths:
@@ -1012,9 +1416,17 @@ def main(argv=None):
             paths = sorted({str(p) for p in walk_files(args.root)})
 
     findings = scan_paths(paths, root=args.root)
-    report(findings, scanned=len(paths), label=label)
+    report(findings, scanned=len(paths), label=label, show_excerpt=show_excerpt)
     return 1 if findings else 0
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except Exception:
+        if any(
+            arg == "--private-words" or arg.startswith("--private-words=") for arg in sys.argv[1:]
+        ):
+            print("leakcheck: private word check failed due to an internal error")
+            sys.exit(1)
+        raise

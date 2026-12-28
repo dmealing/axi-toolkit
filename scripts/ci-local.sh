@@ -81,9 +81,10 @@
 # SKIPPED and never as PASS, and the run's last line names it. The override does
 # not skip a fetch that would have worked.
 #
-# NOT COVERED. hygiene.yml's pull request title and body leak scan
-# (`leakcheck.py --pull-request N`) has no local home: the text it scans exists
-# only on GitHub, after the pull request is opened.
+# NOT COVERED. hygiene.yml's pull request scans (`leakcheck.py --pull-request N`
+# and `leakcheck.py --pull-request N --private-words`) have no local home: the
+# pull request surfaces exist only on GitHub, and `PRIVATE_WORDS` is a repository
+# secret.
 #
 # The Python sections run from python/. The environment is python/.venv, built by
 # `python/scripts/dev-setup.sh --reqgen` when it is
@@ -148,7 +149,11 @@ ensure_venv() {
 
 sec_leakcheck() {
   python3 scripts/leakcheck.py --demo
-  python3 scripts/leakcheck.py
+  if [ -n "${GITHUB_ACTIONS:-}" ]; then
+    python3 scripts/leakcheck.py --no-excerpt
+  else
+    python3 scripts/leakcheck.py
+  fi
 }
 
 sec_commits() {

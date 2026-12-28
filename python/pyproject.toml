@@ -68,10 +68,11 @@ Documentation = "https://github.com/dmealing/axi-toolkit/tree/main/python#readme
 packages = ["src/axi_toolkit"]
 
 # This directory is the whole sdist, so ts/ and the repository's own tooling are outside it. The
-# two tests that judge that tooling (scripts/commitcheck.py, scripts/ci-local.sh and vendor/,
-# all at the repository root) would have nothing to read from an unpacked sdist, so they stay out.
+# tests that judge that tooling (scripts/commitcheck.py, scripts/leakcheck.py, scripts/ci-local.sh
+# and vendor/, all at the repository root) would have nothing to read from an unpacked sdist, so
+# they stay out.
 [tool.hatch.build.targets.sdist]
-exclude = ["/tests/test_commit_message.py", "/tests/test_ci_local.py"]
+exclude = ["/tests/test_commit_message.py", "/tests/test_ci_local.py", "/tests/test_leakcheck.py"]
 
 [tool.ruff]
 line-length = 100

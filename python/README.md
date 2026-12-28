@@ -169,9 +169,13 @@ created, modified or removed.
 This repository is public. `scripts/leakcheck.py` (at the repository root) blocks installation-specific data —
 addresses, credentials, home paths, hardware identifiers — from files, commit messages
 **and pull request titles and bodies**, which is the surface no hook can reach and the
-one a pipeline writes into after every other check has run. Its coverage is bounded: it
-narrows how a leak can happen and misses generic public hostnames, secrets that are
-neither JWT-shaped nor bearer-prefixed, and anything inside a binary.
+one a pipeline writes into after every other check has run. On pull requests,
+`.github/workflows/hygiene.yml` also runs `--pull-request N --private-words` against the
+`PRIVATE_WORDS` repository secret (scoped to that step only, never `pull_request_target`) over
+added or changed files (contents and names), commit messages, branch name, title and body,
+printing only match counts by place and skipping cleanly on pull requests from forks. Its
+coverage is bounded: it narrows how a leak can happen and misses generic public hostnames,
+secrets that are neither JWT-shaped nor bearer-prefixed, and anything inside a binary.
 
 ## Licence
 

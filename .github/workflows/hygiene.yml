@@ -36,7 +36,15 @@
 # The second is release-please's: a body that names the commit-override marker
 # replaces the merged commit message with whatever follows the word, and a
 # paragraph *about* the mechanism is enough to do it. It has already cost a
-# sibling project a release. Still one job, still seconds.
+# sibling project a release.
+#
+# The third is the private-word alarm: a pull request scan against the
+# `PRIVATE_WORDS` repository secret (scoped to that step's environment only,
+# never under `pull_request_target`) that checks changed files (contents and
+# names), commit messages, branch name, title and body, printing only match
+# counts by place. Fork PRs receive no repository secrets and skip cleanly while
+# every other check still runs; a same-repo PR with a missing or empty secret
+# fails closed. Still one job, still seconds.
 name: hygiene
 
 on:
@@ -68,7 +76,7 @@ jobs:
       - name: Self-test against a synthetic dirty fixture
         run: python3 scripts/leakcheck.py --demo
       - name: Scan every tracked file
-        run: python3 scripts/leakcheck.py
+        run: python3 scripts/leakcheck.py --no-excerpt
       # The surface no hook and no checkout can reach. Fails closed: without a
       # token, or on a fetch that does not answer, it fails the check rather than
       # reporting a clean it cannot support. It reports the field, line and
@@ -85,3 +93,13 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: python3 scripts/commitcheck.py --pull-request "${{ github.event.pull_request.number }}"
+      # Private-word alarm: reads PRIVATE_WORDS from this step's environment only
+      # and prints only match counts by place. Fork PRs get no repository secrets
+      # under pull_request (never pull_request_target), so they skip cleanly while
+      # every check above still runs; a same-repo PR with a missing or empty secret
+      # fails closed.
+      - name: Scan the pull request for private words
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PRIVATE_WORDS: ${{ secrets.PRIVATE_WORDS }}
+        run: python3 scripts/leakcheck.py --pull-request "${{ github.event.pull_request.number }}" --private-words
