@@ -40,7 +40,10 @@ version, and the Python changelog lives in `python/CHANGELOG.md`.
 
 This repository is public and must stay generic: no host addresses, credentials, real data
 or local paths in any file, fixture, test or commit message. `scripts/leakcheck.py` enforces
-it; `AGENTS.md` explains why.
+it; `AGENTS.md` explains why. On pull requests, `.github/workflows/hygiene.yml` also runs
+`scripts/leakcheck.py --pull-request N --private-words` against the `PRIVATE_WORDS` repository
+secret over changed files (contents and names), commit messages, branch name, title and body,
+printing only match counts by place and skipping cleanly on fork pull requests.
 
 ## Licence
 
