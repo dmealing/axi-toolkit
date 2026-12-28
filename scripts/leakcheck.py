@@ -46,7 +46,8 @@ Usage:
   scripts/leakcheck.py --commit-msg PATH   scan a commit message
   scripts/leakcheck.py --pull-request N    scan a pull request's title and body
   scripts/leakcheck.py --pull-request N --private-words
-                                           scan a pull request against PRIVATE_WORDS (counts only)
+                                           scan a pull request against PRIVATE_WORDS (counts only;
+                                           one literal entry per line, # comments need their own line)
   scripts/leakcheck.py PATH [PATH...]      scan explicit files or directories
   scripts/leakcheck.py --no-excerpt        omit matched excerpts (for public logs)
   scripts/leakcheck.py --demo              scan a synthetic dirty tree and expect failure
@@ -775,10 +776,12 @@ class _PrivateWordsError(Exception):
 
 
 def _is_usable_private_entry(entry):
-    """Whether ``entry`` can be matched as a plain whole word or phrase.
+    """Whether ``entry`` can be matched as a private word or phrase.
 
-    An entry must be non-empty, carry no control characters, and begin and end
-    with a letter or digit so whole-word boundaries are well-defined.
+    An entry must be non-empty, carry no control characters, and contain at
+    least one letter or digit. Entries that begin or end with punctuation (such
+    as ``/``, ``@``, or ``:``) are accepted; whole-word boundaries are applied
+    only on sides where the entry itself begins or ends with a letter or digit.
     """
     if not entry:
         return False
@@ -787,7 +790,7 @@ def _is_usable_private_entry(entry):
         for ch in entry
     ):
         return False
-    return entry[0].isalnum() and entry[-1].isalnum()
+    return any(ch.isalnum() for ch in entry)
 
 
 def parse_private_words(raw):
@@ -798,6 +801,7 @@ def parse_private_words(raw):
     """
     if raw is None:
         return (), 0
+    raw = raw.lstrip("\ufeff")
     entries = []
     seen = set()
     unusable = 0
@@ -817,19 +821,24 @@ def parse_private_words(raw):
     return tuple(entries), unusable
 
 
+def _private_word_pattern(entry):
+    prefix = r"(?<![^\W_])" if entry[0].isalnum() else ""
+    suffix = r"(?![^\W_])" if entry[-1].isalnum() else ""
+    return f"{prefix}{re.escape(entry)}{suffix}"
+
+
 def compile_private_words(entries):
-    """Compile plain words or phrases into one case-insensitive whole-word regex.
+    """Compile plain words or phrases into one case-insensitive regex.
 
     Word boundaries treat letters and digits as word characters and separators
-    (including ``_``, ``-``, ``/``, and ``.``) as boundaries, so an entry
-    matches in snake_case identifiers, file names, and branch names while never
-    matching inside a longer word.
+    (including ``_``, ``-``, ``/``, and ``.``) as boundaries, and are required
+    only on a side where the entry itself begins or ends with a letter or digit.
     """
     if not entries:
         return None
     ordered = sorted(entries, key=len, reverse=True)
-    body = "|".join(re.escape(entry) for entry in ordered)
-    return re.compile(rf"(?<![^\W_])(?:{body})(?![^\W_])", re.IGNORECASE)
+    body = "|".join(_private_word_pattern(entry) for entry in ordered)
+    return re.compile(f"(?:{body})", re.IGNORECASE)
 
 
 def scan_private_words(
@@ -1205,20 +1214,23 @@ def run_demo():
         )
         return 1
     # Private-word mode, proven with made-up words across every place, ensuring
-    # longer words do not match and no listed word appears in the output.
-    demo_entries, demo_unusable = parse_private_words("# demo list\n\nquokka\namber lantern\n---\n")
-    if len(demo_entries) != 2 or demo_unusable != 1:
+    # punctuation-edged entries work, longer words do not match, and no listed
+    # word appears in the output.
+    demo_entries, demo_unusable = parse_private_words(
+        "# demo list\n\nquokka\namber lantern\n/banyan\n@fjord/\ncobalt:\n---\n"
+    )
+    if len(demo_entries) != 5 or demo_unusable != 1:
         print("error: private word parser did not separate usable entries from unusable lines")
         return 1
     demo_pattern = compile_private_words(demo_entries)
     demo_dirty = scan_private_words(
         demo_pattern,
-        file_contents=("Spotted a QUOKKA near the gate.\n",),
+        file_contents=("Spotted a QUOKKA at /BANYAN and user@fjord/repo.\n",),
         file_names=("docs/quokka_notes.md",),
-        commit_messages=("feat: mention Amber Lantern in summary\n",),
+        commit_messages=("feat: mention Amber Lantern and cobalt:8080\n",),
         branch_name="feat/quokka-demo",
         title="Add amber lantern note",
-        body="See quokka reference.",
+        body="See @FJORD/notes and /banyan/data.",
     )
     missed_places = [place for place in PRIVATE_WORD_PLACES if demo_dirty.get(place, 0) < 1]
     if missed_places:
@@ -1226,12 +1238,12 @@ def run_demo():
         return 1
     demo_clean = scan_private_words(
         demo_pattern,
-        file_contents=("quokkas and prequokka and chamber lanterns\n",),
+        file_contents=("quokkas and prequokka and /banyans and precobalt:8080\n",),
         file_names=("docs/quokkas.md",),
         commit_messages=("feat: discuss quokkas and amber lanterns\n",),
         branch_name="feat/quokkas-demo",
         title="Discuss quokkas",
-        body="No whole-word match in amber lanterns.",
+        body="No match in amber lanterns, /banyan2, or @fjords/.",
     )
     if sum(demo_clean.values()) != 0:
         print("error: private word scan matched inside a longer word")
@@ -1338,7 +1350,8 @@ def main(argv=None):
         action="store_true",
         help=(
             "scan a pull request against the PRIVATE_WORDS environment variable "
-            "(counts only; requires --pull-request)"
+            "(counts only; one literal entry per line, # comments need their own line; "
+            "requires --pull-request)"
         ),
     )
     parser.add_argument(

@@ -131,10 +131,116 @@ def test_parse_private_words_ignores_blanks_comments_and_duplicates():
 
 
 def test_parse_private_words_counts_unusable_lines():
-    raw = "quokka\n---\n(bad|regex)\n/slash-wrapped/\nbad\x00nul\nbad\ttab\namber lantern\n"
+    raw = "quokka\n---\n///\n@/\n:::\nbad\x00nul\nbad\ttab\namber lantern\n"
     entries, unusable = leakcheck.parse_private_words(raw)
     assert entries == ("quokka", "amber lantern")
-    assert unusable == 5
+    assert unusable == 6
+
+
+def test_parse_private_words_accepts_punctuation_edged_entries_and_leading_bom():
+    raw = "\ufeff/banyan\n@fjord/\ncobalt:\nMaple St.\n.quokka.home\n@quokka_user\nbanyan-dir/\n_quokka_host\n"
+    entries, unusable = leakcheck.parse_private_words(raw)
+    assert entries == (
+        "/banyan",
+        "@fjord/",
+        "cobalt:",
+        "Maple St.",
+        ".quokka.home",
+        "@quokka_user",
+        "banyan-dir/",
+        "_quokka_host",
+    )
+    assert unusable == 0
+
+
+def test_punctuation_edged_entries_apply_word_boundaries_only_on_alnum_sides():
+    entries, unusable = leakcheck.parse_private_words(
+        "\ufeff/banyan\n@fjord/\ncobalt:\nMaple St.\n.quokka.home\n@quokka_user\nbanyan-dir/\n_quokka_host\n"
+    )
+    assert unusable == 0
+    pattern = leakcheck.compile_private_words(entries)
+
+    # Leading slash (with BOM on line 1): no left boundary, right boundary required.
+    for text in ("/banyan", "root/banyan/file.txt", "prefix/BANYAN", "path/banyan_dir"):
+        assert leakcheck.scan_private_words(pattern, body=text)["body"] == 1, text
+    for text in ("/banyans", "root/banyan2", "banyan"):
+        assert leakcheck.scan_private_words(pattern, body=text)["body"] == 0, text
+
+    # Trailing slash: left boundary required, no right boundary.
+    for text in ("banyan-dir/", "path/banyan-dir/file.txt", "BANYAN-DIR/sub"):
+        assert leakcheck.scan_private_words(pattern, body=text)["body"] == 1, text
+    for text in ("mybanyan-dir/file.txt", "2banyan-dir/sub", "banyan-dir"):
+        assert leakcheck.scan_private_words(pattern, body=text)["body"] == 0, text
+
+    # Leading @ with trailing slash: neither side requires a word boundary.
+    for text in ("@fjord/", "user@fjord/repo", "git@FJORD/project.git", "x@fjord/y"):
+        assert leakcheck.scan_private_words(pattern, body=text)["body"] == 1, text
+    for text in ("@fjords/", "fjord/", "@fjord"):
+        assert leakcheck.scan_private_words(pattern, body=text)["body"] == 0, text
+
+    # Leading @: no left boundary, right boundary required.
+    for text in ("@quokka_user", "ping @QUOKKA_USER!", "foo@quokka_user.example"):
+        assert leakcheck.scan_private_words(pattern, body=text)["body"] == 1, text
+    for text in ("@quokka_users", "@quokka_user2", "quokka_user"):
+        assert leakcheck.scan_private_words(pattern, body=text)["body"] == 0, text
+
+    # Trailing colon: left boundary required, no right boundary.
+    for text in ("cobalt:", "cobalt:8080", "COBALT:path", "host_cobalt:443", "at cobalt:1"):
+        assert leakcheck.scan_private_words(pattern, body=text)["body"] == 1, text
+    for text in ("precobalt:8080", "mycobalt:path", "2cobalt:80", "cobalt"):
+        assert leakcheck.scan_private_words(pattern, body=text)["body"] == 0, text
+
+    # Trailing period: left boundary required, no right boundary, dot is literal.
+    for text in ("123 Maple St.", "MAPLE ST. apt 4", "Maple St.foo"):
+        assert leakcheck.scan_private_words(pattern, body=text)["body"] == 1, text
+    for text in ("aMaple St.", "123 Maple StX", "123 Maple St"):
+        assert leakcheck.scan_private_words(pattern, body=text)["body"] == 0, text
+
+    # Leading dot: no left boundary, right boundary required, dots are literal.
+    for text in ("box.quokka.home", ".QUOKKA.HOME", "https://api.quokka.home/v1"):
+        assert leakcheck.scan_private_words(pattern, body=text)["body"] == 1, text
+    for text in ("box.quokka.homes", "boxXquokkaXhome", "quokka.home"):
+        assert leakcheck.scan_private_words(pattern, body=text)["body"] == 0, text
+
+    # Leading underscore: no left boundary, right boundary required.
+    for text in ("_quokka_host", "my_quokka_host", "x_QUOKKA_HOST=1"):
+        assert leakcheck.scan_private_words(pattern, body=text)["body"] == 1, text
+    for text in ("_quokka_hosts", "my_quokka_host2", "quokka_host"):
+        assert leakcheck.scan_private_words(pattern, body=text)["body"] == 0, text
+
+
+def test_private_words_pr_scan_with_punctuation_edged_entries_counts_only(monkeypatch):
+    stub = _fake_github(
+        pr_data=_same_repo_pr(
+            title="chore: reference cobalt:8080",
+            body="cloned from git@fjord/repo and /banyan/data",
+            branch="feat/clean-branch",
+            commits=1,
+            changed_files=1,
+        ),
+        commits=[{"commit": {"message": "fix: touch root/banyan"}}],
+        files=[{"filename": "docs/notes.md", "status": "added", "sha": "aaa111"}],
+        blobs={
+            "aaa111": {
+                "encoding": "base64",
+                "content": _b64("user@FJORD/notes and COBALT:443\n"),
+            }
+        },
+    )
+    monkeypatch.setattr(leakcheck, "_github_transport", lambda: stub)
+    monkeypatch.setenv("PRIVATE_WORDS", "/banyan\n@fjord/\ncobalt:\n")
+
+    buf = io.StringIO()
+    rc = leakcheck.check_pull_request_private_words(42, stream=buf)
+    output = buf.getvalue()
+    assert rc == 1
+    assert "unusable" not in output.casefold()
+    assert "  file contents: 2\n" in output
+    assert "  commit messages: 1\n" in output
+    assert "  title: 1\n" in output
+    assert "  body: 2\n" in output
+    for forbidden in ("/banyan", "banyan", "@fjord/", "fjord", "cobalt:", "cobalt", "aaa111"):
+        assert forbidden not in output.casefold()
 
 
 def test_whole_word_case_insensitive_and_literal_matching():
@@ -310,15 +416,16 @@ def test_private_words_unusable_lines_reported_as_count_only(monkeypatch):
         commits=[{"commit": {"message": "chore: clean"}}],
     )
     monkeypatch.setattr(leakcheck, "_github_transport", lambda: stub)
-    monkeypatch.setenv("PRIVATE_WORDS", "quokka\n---secret-marker---\n(badword)\n")
+    monkeypatch.setenv("PRIVATE_WORDS", "quokka\n---\nbad\tsecret\n")
 
     buf = io.StringIO()
     rc = leakcheck.check_pull_request_private_words(42, stream=buf)
     output = buf.getvalue()
     assert rc == 0
     assert "2 unusable line(s)" in output
-    assert "secret-marker" not in output
-    assert "badword" not in output
+    assert "bad" not in output
+    assert "secret" not in output
+    assert "---" not in output
     assert "quokka" not in output
 
 
@@ -387,7 +494,7 @@ def test_fork_pull_request_skips_cleanly_without_secret(monkeypatch, head_repo):
         "",
         "   \n\n",
         "# comment only\n\n",
-        "---\n(invalid)\n",
+        "---\n///\n",
     ],
 )
 def test_missing_or_empty_secret_fails_closed_on_same_repo_pr(monkeypatch, env_value):
@@ -403,7 +510,7 @@ def test_missing_or_empty_secret_fails_closed_on_same_repo_pr(monkeypatch, env_v
     output = buf.getvalue()
     assert rc == 1
     assert "not available" in output.casefold()
-    assert "invalid" not in output
+    assert "///" not in output
     assert "---" not in output
 
 
@@ -569,6 +676,6 @@ def test_demo_covers_private_words_and_leaks_nothing():
     )
     assert result.returncode == 0, result.stdout + result.stderr
     assert "private word check matched all 6 places" in result.stdout
-    assert "quokka" not in result.stdout.casefold()
-    assert "amber lantern" not in result.stdout.casefold()
+    for word in ("quokka", "amber lantern", "/banyan", "banyan", "@fjord/", "fjord", "cobalt:"):
+        assert word not in result.stdout.casefold()
     assert result.stderr == ""
