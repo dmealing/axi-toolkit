@@ -45,6 +45,8 @@ it; `AGENTS.md` explains why. On pull requests, `.github/workflows/hygiene.yml` 
 secret over changed files (contents and names), commit messages, branch name, title and body,
 printing only match counts by place and skipping cleanly on fork pull requests.
 
+Using axi-toolkit? [Tell us what you're building](https://github.com/dmealing/axi-toolkit/issues/new), and star the project if it helps you.
+
 ## Licence
 
 MIT. See [`LICENSE`](LICENSE); each package carries a copy.
