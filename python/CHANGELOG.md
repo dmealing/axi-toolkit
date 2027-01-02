@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.1.0](https://github.com/dmealing/axi-toolkit/compare/v1.0.2...v1.1.0) (2027-01-02)
+
+
+### Features
+
+* **blood:** add axi-toolkit port in Blood ([#66](https://github.com/dmealing/axi-toolkit/issues/66)) ([da4adeb](https://github.com/dmealing/axi-toolkit/commit/da4adebd8b6c2122af0a22dfd6657b6269380d46))
+
 ## [1.0.2](https://github.com/dmealing/axi-toolkit/compare/v1.0.1...v1.0.2) (2026-12-22)
 
 
