@@ -138,14 +138,7 @@ priv fn urlsplit(raw_url: str) -> Option<UrlParts> {
     while start < raw_url.len() && raw_url.byte(start) <= 0x20u8 {
         start += 1
     }
-    let cleaned = ""
-    for i in start..raw_url.len() {
-        let b = raw_url.byte(i)
-        if b != '\t' && b != '\r' && b != '\n' {
-            cleaned.push(raw_url[i..i + 1])
-        }
-    }
-    let rest = cleaned.clone()
+    let rest = raw_url[start..raw_url.len()].clone().replace("\t", "").replace("\r", "").replace("\n", "")
     let scheme = ""
     if (try rest.find(":")).ok() is .Some(colon) {
         if colon > 0u64 && std.text.is_ascii_alpha(rest.byte(0)) {
@@ -427,6 +420,7 @@ test "envconfig normalize and load" {
         assert normalize_base_url("host.example.com", s)? == "https://host.example.com"
         assert normalize_base_url("https://host.example.com/api/", s)? == "https://host.example.com"
         assert normalize_base_url("https://proxy.example.com/prefix", s)? == "https://proxy.example.com/prefix"
+        assert normalize_base_url("https://host.example.com/café", s)? == "https://host.example.com/café"
 
         let env = Map.new<str, str>()
         env.insert("EX_SERVER", " h.example.com ")

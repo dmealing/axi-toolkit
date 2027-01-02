@@ -60,11 +60,7 @@ priv fn trim_leading_slashes(s: str) -> str {
 }
 
 priv fn is_cleartext_http(url: str) -> bool {
-    if url.len() < 7u64 {
-        return false
-    }
-    let prefix = url[0..7].clone()
-    std.text.ascii_lower_str(prefix) == "http://"
+    std.text.ascii_lower_str(url).starts_with("http://")
 }
 
 /// Create a client for `base_url` with bearer `token`, registering `token` with `Boundary`.
@@ -255,6 +251,7 @@ test "http cleartext guard refuses plain http regardless of scheme case" {
             assert res is .Err(e) && e.code == .Some(CODE_INSECURE_URL)
         }
         assert http.ClientStubCtrl.request_count() == 0u64
+        assert !is_cleartext_http("éééé")
 
         // Uppercase HTTPS passes the cleartext guard.
         http.ClientStubCtrl.on_get("/ok", 200u16, "yes")

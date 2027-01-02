@@ -309,7 +309,12 @@ priv fn is_jwt_seg_char(c: std.text.Char) -> bool {
 priv fn find_jwt(text: str, from: u64) -> Option<Match> {
     let pos = from
     while pos < text.len() {
-        if pos + 3u64 <= text.len() && text[pos..pos + 3u64] == "eyJ" && boundary_before(text, pos) {
+        if pos + 3u64 <= text.len()
+            && text.byte(pos) == 'e'
+            && text.byte(pos + 1u64) == 'y'
+            && text.byte(pos + 2u64) == 'J'
+            && boundary_before(text, pos)
+        {
             if run_end(text, pos + 3u64, 4u64, is_jwt_seg_char) is .Some(first) {
                 if first < text.len() && text.byte(first) == '.' {
                     if run_end(text, first + 1u64, 4u64, is_jwt_seg_char) is .Some(second) {
@@ -593,6 +598,7 @@ test "redact bearer jwt literals and registered shapes" {
     jwt.push(".")
     jwt.push("c2lnbmF0")
     assert r.redact("leaked $jwt here") == "leaked <redacted> here"
+    assert r.redact("café 🎵 $jwt é") == "café 🎵 <redacted> é"
 
     r.register_secret("someone:example-secret", 4)
     r.register_secret("example-secret", 4)

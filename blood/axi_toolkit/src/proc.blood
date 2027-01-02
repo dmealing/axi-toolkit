@@ -5,6 +5,7 @@ namespace axi_toolkit.proc
 pub const DEFAULT_TIMEOUT_NS: u64 = 30_000_000_000
 /// Default cap per captured stream in bytes (8 MiB).
 pub const DEFAULT_MAX_OUTPUT: u64 = 8 * 1024 * 1024
+priv const POST_EXIT_DRAIN_NS: u64 = 1_000_000_000
 
 pub const CODE_SECRET_ON_ARGV: str = "SECRET_ON_ARGV"
 pub const CODE_SPAWN_FAILED: str = "SPAWN_FAILED"
@@ -206,14 +207,6 @@ pub fn Command.run(
         },
     }
 
-    if c.stdin_bytes is .Some(data) {
-        let wrote = try child.write_all(data)
-        if wrote is .Err(_) {
-            // Child may exit before reading stdin; still close stdin and collect status.
-        }
-        child.close_stdin()
-    }
-
     let out_buf: Vec<u8> = []
     let err_buf: Vec<u8> = []
     let truncated = false
@@ -223,16 +216,38 @@ pub fn Command.run(
     let started = std.sys.Clock.now()
     let exit_opt: Option<std.sys.Exit> = .None
     let timed_out = false
+    let deadline_ns = c.timeout_ns
+    let stdin_pending = c.stdin_bytes.is_some()
+    let stdin_sent: u64 = 0
 
     while !out_eof || !err_eof || exit_opt.is_none() {
         let elapsed = std.sys.Clock.now() - started
-        if elapsed >= c.timeout_ns {
-            timed_out = true
+        if elapsed >= deadline_ns {
+            timed_out = exit_opt.is_none()
             break
         }
-        let remaining = c.timeout_ns - elapsed
+        let remaining = deadline_ns - elapsed
         let poll_ns = if remaining < 10_000_000u64 { remaining } else { 10_000_000u64 }
 
+        if stdin_pending {
+            if c.stdin_bytes is .Some(data) {
+                let wrote = try child.write_some(data[stdin_sent..data.len()])
+                match wrote {
+                    .Ok(n) => {
+                        stdin_sent += n
+                    },
+                    .Err(e) => {
+                        if !(e.kind is .WouldBlock) {
+                            stdin_sent = data.len()
+                        }
+                    },
+                }
+                if stdin_sent >= data.len() {
+                    child.close_stdin()
+                    stdin_pending = false
+                }
+            }
+        }
         if !out_eof {
             chunk.clear()
             let r = try child.read_stdout_within(mut chunk, poll_ns)
@@ -273,6 +288,9 @@ pub fn Command.run(
             let w = try child.try_wait()
             if w is .Ok(.Some(st)) {
                 exit_opt = .Some(st)
+                deadline_ns = std.sys.Clock.now() - started + POST_EXIT_DRAIN_NS
+            } else if out_eof && err_eof {
+                std.sys.Clock.sleep(std.time.millis(1))
             }
         }
     }
@@ -344,5 +362,28 @@ test "proc captures stdout stderr status stdin timeout and redaction" {
             .with_timeout_ms(200)
             .run()
         assert timed is .Err(.TimedOut { .. })
+
+        let big = ""
+        for _ in 0..20000u64 {
+            big.push("0123456789abcdef")
+        }
+        let echoed = Command.new("cat").with_stdin_str(big).run()?
+        assert echoed.stdout == big
+
+        let unread = try Command.new("sh")
+            .arg("-c")
+            .arg("exec sleep 5")
+            .with_stdin_str(big)
+            .with_timeout_ms(200)
+            .run()
+        assert unread is .Err(.TimedOut { .. })
+
+        let held = Command.new("sh")
+            .arg("-c")
+            .arg("echo done; sleep 5 &")
+            .with_timeout_ms(3000)
+            .run()?
+        assert held.stdout == "done\n"
+        assert held.success()
     }
 }
