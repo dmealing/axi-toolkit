@@ -121,6 +121,22 @@ jobs:
           components: rustfmt, clippy
       - run: scripts/ci-local.sh --only rsfmt --only rstest
 
+  # The Blood workspace in blood/. Reads conformance/ and the Python package's TOON fixtures
+  # in place. Uses the runner's Clang >= 18 when present and fetches the pinned Blood compiler
+  # archive (verified by SHA-256) into blood/.toolchain/.
+  blood:
+    name: blood
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: scripts/ci-local.sh --only bloodlint --only bloodtest
+
   test:
     name: test (py${{ matrix.python-version }})
     # setup-python has no 3.9 build for the image `ubuntu-latest` now names.
@@ -220,7 +236,7 @@ jobs:
   # over a failed dependency would count as passing.
   ci:
     name: ci
-    needs: [leakcheck, commits, lint, test, requirements, verify, drift, typescript, rust]
+    needs: [leakcheck, commits, lint, test, requirements, verify, drift, typescript, rust, blood]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5

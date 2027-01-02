@@ -1,0 +1,12 @@
+Workspace {
+    toolchain: "0.0.30"
+    members: [
+        "axi_toolkit",
+        "http",
+        "examples/hello-axi",
+    ]
+    grants: [
+        Grant { via: ["http", "schedule"], source: .Blood, caps: [.Clock] }
+        Grant { via: ["http", "tls.io"], source: .Blood, caps: [.Fs, .Net] }
+    ]
+}

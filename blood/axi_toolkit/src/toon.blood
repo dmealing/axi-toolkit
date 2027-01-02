@@ -1,0 +1,1105 @@
+/// A strict, std-only encoder for TOON (Token-Oriented Object Notation).
+///
+/// Follows TOON specification v4.4 in its default `Dialect.Spec`, and supports
+/// `Dialect.ToonJs2` for parity with `@toon-format/toon` 2.3.x.
+namespace axi_toolkit.toon
+
+/// One ordered key/value pair inside a `Value.Object`.
+pub struct Entry {
+    pub key: str
+    pub value: Value
+}
+
+/// A JSON-shaped value whose object keys preserve insertion order.
+///
+/// `BigInt` preserves exact integer digits outside `i64` so large JSON integer
+/// literals round-trip without binary64 rounding.
+pub enum Value {
+    Null
+    Bool { value: bool }
+    Int { value: i64 }
+    BigInt { digits: str }
+    Num { value: f64 }
+    Str { value: str }
+    Array { items: Vec<Value> }
+    Object { entries: Vec<Entry> }
+}
+
+/// Structural equality for `Value`.
+pub fn Value.equals(a: Value, b: Value) -> bool {
+    match (a, b) {
+        (.Null, .Null) => true,
+        (.Bool { value: x }, .Bool { value: y }) => x == y,
+        (.Int { value: x }, .Int { value: y }) => x == y,
+        (.BigInt { digits: x }, .BigInt { digits: y }) => x == y,
+        (.Num { value: x }, .Num { value: y }) => x == y,
+        (.Str { value: x }, .Str { value: y }) => x == y,
+        (.Array { items: xs }, .Array { items: ys }) => {
+            if xs.len() != ys.len() {
+                return false
+            }
+            for i in 0..xs.len() {
+                if !Value.equals(xs[i], ys[i]) {
+                    return false
+                }
+            }
+            true
+        },
+        (.Object { entries: xs }, .Object { entries: ys }) => {
+            if xs.len() != ys.len() {
+                return false
+            }
+            for i in 0..xs.len() {
+                if xs[i].key != ys[i].key || !Value.equals(xs[i].value, ys[i].value) {
+                    return false
+                }
+            }
+            true
+        },
+        _ => false,
+    }
+}
+
+/// Deep copy of a `Value`.
+pub fn Value.copy_val(v: Value) -> Value {
+    match v {
+        .Null => .Null,
+        .Bool { value } => .Bool { value },
+        .Int { value } => .Int { value },
+        .BigInt { digits } => .BigInt { digits: digits.clone() },
+        .Num { value } => .Num { value },
+        .Str { value } => .Str { value: value.clone() },
+        .Array { items } => {
+            let out: Vec<Value> = []
+            for item in items {
+                out.push(Value.copy_val(item))
+            }
+            .Array { items: move out }
+        },
+        .Object { entries } => {
+            let out: Vec<Entry> = []
+            for e in entries {
+                out.push(Entry { key: e.key.clone(), value: Value.copy_val(e.value) })
+            }
+            .Object { entries: move out }
+        },
+    }
+}
+
+/// Convenience constructors for `Value`.
+pub fn Value.str_val(s: str) -> Value {
+    .Str { value: s.clone() }
+}
+
+pub fn Value.int_val(n: i64) -> Value {
+    .Int { value: n }
+}
+
+pub fn Value.bool_val(b: bool) -> Value {
+    .Bool { value: b }
+}
+
+pub fn Value.num_val(n: f64) -> Value {
+    .Num { value: n }
+}
+
+pub fn Value.str_array(items: Vec<str>) -> Value {
+    let out: Vec<Value> = []
+    for s in items {
+        out.push(.Str { value: s.clone() })
+    }
+    .Array { items: move out }
+}
+
+pub fn Value.entry(key: str, move value: Value) -> Entry {
+    Entry { key: key.clone(), value: move value }
+}
+
+/// Convert a `std.json.Value` into a TOON `Value`, preserving exact integers.
+pub fn Value.from_json(v: std.json.Value) -> Value {
+    match v {
+        .Null => .Null,
+        .Bool { value } => .Bool { value },
+        .Number { value } => parse_json_number(value.text),
+        .Str { value } => .Str { value: value.clone() },
+        .List { items } => {
+            let out: Vec<Value> = []
+            for i in 0..items.len() {
+                out.push(Value.from_json(items[i]))
+            }
+            .Array { items: move out }
+        },
+        .Object { keys, values } => {
+            let out: Vec<Entry> = []
+            for i in 0..keys.len() {
+                out.push(Entry {
+                    key: keys[i].clone(),
+                    value: Value.from_json(values[i]),
+                })
+            }
+            .Object { entries: move out }
+        },
+    }
+}
+
+priv fn parse_json_number(text: str) -> Value {
+    if !text.contains(".") && !text.contains("e") && !text.contains("E") {
+        let parsed: Option<i64> = try std.num.parse_i64(text)
+        if parsed is .Some(n) {
+            return .Int { value: n }
+        }
+        return .BigInt { digits: text.clone() }
+    }
+    let f = (try std.num.parse_f64(text)).ok() ?? 0.0
+    .Num { value: f }
+}
+
+/// Delimiter used between array values and tabular cells.
+@derive(Copy, Eq)
+pub enum Delimiter {
+    Comma
+    Tab
+    Pipe
+}
+
+pub fn Delimiter.symbol_str(d: Delimiter) -> str {
+    match d {
+        .Comma => ",",
+        .Tab => "\t",
+        .Pipe => "|",
+    }
+}
+
+pub fn Delimiter.bracket_symbol(d: Delimiter) -> str {
+    match d {
+        .Comma => "",
+        .Tab => "\t",
+        .Pipe => "|",
+    }
+}
+
+pub fn Delimiter.from_symbol(s: str) -> Option<Delimiter> {
+    match s {
+        "," => .Some(.Comma),
+        "\t" => .Some(.Tab),
+        "|" => .Some(.Pipe),
+        _ => .None,
+    }
+}
+
+/// Which encoder dialect's rules apply where spec v4.4 and `@toon-format/toon` 2.3.x differ.
+@derive(Copy, Eq)
+pub enum Dialect {
+    Spec
+    ToonJs2
+}
+
+/// Encoder options.
+@derive(Copy, Eq)
+pub struct Options {
+    pub indent: u64 = 2
+    pub delimiter: Delimiter = .Comma
+    pub dialect: Dialect = .Spec
+}
+
+pub fn Options.default() -> Options {
+    Options {}
+}
+
+/// JavaScript's `\s` set (`String.prototype.trim`).
+pub fn is_js_space(c: std.text.Char) -> bool {
+    let u: u32 = c
+    u == 0x09u32
+        || u == 0x0au32
+        || u == 0x0bu32
+        || u == 0x0cu32
+        || u == 0x0du32
+        || u == 0x20u32
+        || u == 0xa0u32
+        || u == 0x1680u32
+        || (u >= 0x2000u32 && u <= 0x200au32)
+        || u == 0x2028u32
+        || u == 0x2029u32
+        || u == 0x202fu32
+        || u == 0x205fu32
+        || u == 0x3000u32
+        || u == 0xfeffu32
+}
+
+/// Encode with default options. No trailing newline.
+pub fn encode(value: Value) -> str {
+    encode_with(value, Options.default())
+}
+
+/// Encode with explicit options. No trailing newline.
+pub fn encode_with(value: Value, opts: Options) -> str {
+    std.text.join(encode_root(value, opts), "\n")
+}
+
+/// Encode one primitive as a field value using default options.
+pub fn encode_scalar(value: Value) -> str {
+    encode_scalar_with(value, Options.default())
+}
+
+/// Encode one primitive as a field value using explicit options.
+pub fn encode_scalar_with(value: Value, opts: Options) -> str {
+    encode_primitive(value, opts)
+}
+
+priv struct Field {
+    name: str
+    nested: Option<Vec<Field>>
+}
+
+priv fn is_primitive(v: Value) -> bool {
+    match v {
+        .Array { .. } | .Object { .. } => false,
+        _ => true,
+    }
+}
+
+priv fn is_bare_key(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    let first = s.byte(0)
+    if !std.text.is_ascii_alpha(first) && first != '_' {
+        return false
+    }
+    for i in 1..s.len() {
+        let b = s.byte(i)
+        if !std.text.is_ascii_alnum(b) && b != '_' && b != '.' {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_numeric_like(s: str, dialect: Dialect) -> bool {
+    let n = s.len()
+    let i: u64 = 0
+    if i < n {
+        let b = s.byte(i)
+        let is_sign = match dialect {
+            .Spec => b == '+' || b == '-',
+            .ToonJs2 => b == '-',
+        }
+        if is_sign {
+            i += 1
+        }
+    }
+    let start1 = i
+    while i < n && std.text.is_ascii_digit(s.byte(i)) {
+        i += 1
+    }
+    if i == start1 {
+        return false
+    }
+    if i < n && s.byte(i) == '.' {
+        i += 1
+        let start2 = i
+        while i < n && std.text.is_ascii_digit(s.byte(i)) {
+            i += 1
+        }
+        if i == start2 {
+            return false
+        }
+    }
+    if i < n && (s.byte(i) == 'e' || s.byte(i) == 'E') {
+        i += 1
+        if i < n && (s.byte(i) == '+' || s.byte(i) == '-') {
+            i += 1
+        }
+        let start3 = i
+        while i < n && std.text.is_ascii_digit(s.byte(i)) {
+            i += 1
+        }
+        if i == start3 {
+            return false
+        }
+    }
+    i == n
+}
+
+priv fn push_u4_hex(mut out: str, u: u32) {
+    let shift: u64 = 16
+    while shift > 0 {
+        shift -= 4
+        let nib = (u >> shift.to_u32()) & 0xfu32
+        let d = match nib {
+            0u32 => "0",
+            1u32 => "1",
+            2u32 => "2",
+            3u32 => "3",
+            4u32 => "4",
+            5u32 => "5",
+            6u32 => "6",
+            7u32 => "7",
+            8u32 => "8",
+            9u32 => "9",
+            10u32 => "a",
+            11u32 => "b",
+            12u32 => "c",
+            13u32 => "d",
+            14u32 => "e",
+            _ => "f",
+        }
+        out.push(d)
+    }
+}
+
+priv fn quote(s: str) -> str {
+    let out = "\""
+    let i: u64 = 0
+    while i < s.len() {
+        let d = std.text.decode_char(s, i)
+        let u: u32 = d.c
+        if u == 0x5cu32 {
+            out.push("\\\\")
+        } else if u == 0x22u32 {
+            out.push("\\\"")
+        } else if u == 0x0au32 {
+            out.push("\\n")
+        } else if u == 0x0du32 {
+            out.push("\\r")
+        } else if u == 0x09u32 {
+            out.push("\\t")
+        } else if u < 0x20u32 {
+            out.push("\\u")
+            push_u4_hex(mut out, u)
+        } else {
+            std.text.push_char(mut out, d.c)
+        }
+        i += d.len
+    }
+    out.push("\"")
+    out
+}
+
+/// Format an exact integral `f64` with `0 < |v| < 1e21` into exact decimal digits.
+priv fn format_exact_integral_f64(v: f64) -> str {
+    let bits = std.f64.to_bits(v)
+    let neg = (bits >> 63u64) != 0u64
+    let exp_bits = ((bits >> 52u64) & 0x7ffu64).to_i64()
+    let exp = exp_bits - 1023i64
+    let mant = (bits & 0x000f_ffff_ffff_ffffu64) | 0x0010_0000_0000_0000u64
+    if exp <= 52i64 {
+        let shift = (52i64 - exp).to_u64()
+        let val = mant >> shift
+        let out = if neg { "-" } else { "" }
+        std.text.push_u64(mut out, val)
+        return out
+    }
+    // 52 < exp < 70: shift <= 17; compute mant * 2^shift in base 10^9 limbs.
+    let shift = (exp - 52i64).to_u64()
+    let base: u64 = 1_000_000_000u64
+    let d0: u64 = mant % base
+    let d1: u64 = mant / base
+    let d2: u64 = 0u64
+    for _ in 0..shift {
+        let c0 = d0 * 2u64
+        d0 = c0 % base
+        let carry1 = c0 / base
+        let c1 = d1 * 2u64 + carry1
+        d1 = c1 % base
+        let carry2 = c1 / base
+        d2 = d2 * 2u64 + carry2
+    }
+    let out = if neg { "-" } else { "" }
+    if d2 > 0u64 {
+        std.text.push_u64(mut out, d2)
+        push_zero_padded_9(mut out, d1)
+        push_zero_padded_9(mut out, d0)
+    } else if d1 > 0u64 {
+        std.text.push_u64(mut out, d1)
+        push_zero_padded_9(mut out, d0)
+    } else {
+        std.text.push_u64(mut out, d0)
+    }
+    out
+}
+
+priv fn push_zero_padded_9(mut out: str, n: u64) {
+    let s = ""
+    std.text.push_u64(mut s, n)
+    let pad = 9u64 - s.len()
+    for _ in 0..pad {
+        out.push("0")
+    }
+    out.push(s)
+}
+
+/// Expand a shortest scientific-notation string like `1e-6`, `-1.5e-6`, `1e20` to plain decimal.
+priv fn expand_sci_to_decimal(sci: str) -> str {
+    let e_pos = match (try sci.find("e")).ok() {
+        .Some(p) => p,
+        .None => match (try sci.find("E")).ok() {
+            .Some(p) => p,
+            .None => return sci.clone(),
+        },
+    }
+    let mant = sci[0..e_pos]
+    let exp_str = sci[e_pos + 1..sci.len()]
+    let exp = (try std.num.parse_i64(exp_str)).ok() ?? 0i64
+    let neg = mant.starts_with("-")
+    let body = if neg { mant[1..mant.len()] } else { mant }
+    let digits = ""
+    let frac_len: i64 = 0
+    if (try body.find(".")).ok() is .Some(dot) {
+        digits.push(body[0..dot])
+        let frac = body[dot + 1..body.len()]
+        digits.push(frac)
+        frac_len = frac.len().to_i64()
+    } else {
+        digits.push(body)
+    }
+    let int_digits = digits.len().to_i64() - frac_len + exp
+    let out = if neg { "-" } else { "" }
+    if int_digits <= 0i64 {
+        out.push("0.")
+        let zeros = (-int_digits).to_u64()
+        for _ in 0..zeros {
+            out.push("0")
+        }
+        out.push(digits)
+    } else if int_digits >= digits.len().to_i64() {
+        out.push(digits)
+        let zeros = (int_digits - digits.len().to_i64()).to_u64()
+        for _ in 0..zeros {
+            out.push("0")
+        }
+    } else {
+        let cut = int_digits.to_u64()
+        out.push(digits[0..cut])
+        out.push(".")
+        out.push(digits[cut..digits.len()])
+    }
+    out
+}
+
+/// Normalize a shortest float representation to scientific notation with signed exponent.
+priv fn format_exponent_form(shortest: str, pad_two: bool) -> str {
+    let e_opt: Option<u64> = match (try shortest.find("e")).ok() {
+        .Some(p) => .Some(p),
+        .None => (try shortest.find("E")).ok(),
+    }
+    if e_opt is .Some(e_pos) {
+        let mant = shortest[0..e_pos]
+        let exp_raw = shortest[e_pos + 1..shortest.len()]
+        let sign = if exp_raw.starts_with("-") { "-" } else { "+" }
+        let digits = if exp_raw.starts_with("-") || exp_raw.starts_with("+") {
+            exp_raw[1..exp_raw.len()].clone()
+        } else {
+            exp_raw.clone()
+        }
+        // Strip leading zeros on exponent digits, keeping at least one digit.
+        let k: u64 = 0
+        while k + 1 < digits.len() && digits.byte(k) == '0' {
+            k += 1
+        }
+        let clean = digits[k..digits.len()]
+        let out = mant.clone()
+        out.push("e")
+        out.push(sign)
+        if pad_two && clean.len() < 2 {
+            out.push("0")
+        }
+        out.push(clean)
+        return out
+    }
+    // Convert plain decimal string (outside [1e-6, 1e21)) into scientific notation.
+    let neg = shortest.starts_with("-")
+    let body = if neg { shortest[1..shortest.len()] } else { shortest }
+    let digits = ""
+    let dot_pos: i64 = body.len().to_i64()
+    if (try body.find(".")).ok() is .Some(dot) {
+        dot_pos = dot.to_i64()
+        digits.push(body[0..dot])
+        digits.push(body[dot + 1..body.len()])
+    } else {
+        digits.push(body)
+    }
+    let first_nz: u64 = 0
+    while first_nz < digits.len() && digits.byte(first_nz) == '0' {
+        first_nz += 1
+    }
+    if first_nz == digits.len() {
+        return "0"
+    }
+    let last_nz = digits.len()
+    while last_nz > first_nz + 1 && digits.byte(last_nz - 1) == '0' {
+        last_nz -= 1
+    }
+    let sig = digits[first_nz..last_nz]
+    let exp = dot_pos - first_nz.to_i64() - 1i64
+    let out = if neg { "-" } else { "" }
+    out.push(sig[0..1])
+    if sig.len() > 1 {
+        out.push(".")
+        out.push(sig[1..sig.len()])
+    }
+    out.push("e")
+    if exp < 0i64 {
+        out.push("-")
+        let abs_e = (-exp).to_u64()
+        if pad_two && abs_e < 10u64 {
+            out.push("0")
+        }
+        std.text.push_u64(mut out, abs_e)
+    } else {
+        out.push("+")
+        let abs_e = exp.to_u64()
+        if pad_two && abs_e < 10u64 {
+            out.push("0")
+        }
+        std.text.push_u64(mut out, abs_e)
+    }
+    out
+}
+
+/// Section 2: canonical decimal form for 0 and 1e-6 <= |x| < 1e21; exponent form outside.
+priv fn format_number(v: f64, dialect: Dialect) -> str {
+    if !std.f64.is_finite(v) {
+        return "null"
+    }
+    if v == 0.0 {
+        return "0"
+    }
+    let a = if v < 0.0 { -v } else { v }
+    if a >= 1e-6 && a < 1e21 {
+        if dialect == .Spec && std.f64.fract(v) == 0.0 {
+            return format_exact_integral_f64(v)
+        }
+        let s = ""
+        std.text.push_f64_shortest(mut s, v)
+        if s.contains("e") || s.contains("E") {
+            s = expand_sci_to_decimal(s)
+        }
+        if s.contains(".") {
+            let end = s.len()
+            while end > 0 && s.byte(end - 1) == '0' {
+                end -= 1
+            }
+            if end > 0 && s.byte(end - 1) == '.' {
+                end -= 1
+            }
+            return s[0..end].clone()
+        }
+        return s
+    }
+    let s = ""
+    std.text.push_f64_shortest(mut s, v)
+    format_exponent_form(s, dialect == .Spec)
+}
+
+priv fn encode_primitive(v: Value, opts: Options) -> str {
+    match v {
+        .Null => "null",
+        .Bool { value: true } => "true",
+        .Bool { value: false } => "false",
+        .Int { value } => {
+            let out = ""
+            std.text.push_i64(mut out, value)
+            out
+        },
+        .BigInt { digits } => digits.clone(),
+        .Num { value } => format_number(value, opts.dialect),
+        .Str { value } => encode_string(value, opts),
+        _ => "null",
+    }
+}
+
+priv fn starts_or_ends_padded(s: str, dialect: Dialect) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    let first = std.text.decode_char(s, 0).c
+    let last_i: u64 = 0
+    let cur: u64 = 0
+    while cur < s.len() {
+        last_i = cur
+        cur += std.text.decode_char(s, cur).len
+    }
+    let last = std.text.decode_char(s, last_i).c
+    match dialect {
+        .Spec => {
+            let f: u32 = first
+            let l: u32 = last
+            f == 0x20u32 || f == 0x09u32 || l == 0x20u32 || l == 0x09u32
+        },
+        .ToonJs2 => is_js_space(first) || is_js_space(last),
+    }
+}
+
+priv fn needs_quote(s: str, opts: Options) -> bool {
+    if s.is_empty() {
+        return true
+    }
+    if starts_or_ends_padded(s, opts.dialect) {
+        return true
+    }
+    if s == "true" || s == "false" || s == "null" {
+        return true
+    }
+    if is_numeric_like(s, opts.dialect) {
+        return true
+    }
+    if opts.dialect == .Spec && s.starts_with("#") {
+        return true
+    }
+    if s.starts_with("-") {
+        return true
+    }
+    let delim_byte: u8 = match opts.delimiter {
+        .Comma => ',',
+        .Tab => '\t',
+        .Pipe => '|',
+    }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < 0x20u8
+            || b == ':'
+            || b == '"'
+            || b == '\\'
+            || b == '['
+            || b == ']'
+            || b == '{'
+            || b == '}'
+            || b == delim_byte
+        {
+            return true
+        }
+    }
+    false
+}
+
+priv fn encode_string(s: str, opts: Options) -> str {
+    if needs_quote(s, opts) {
+        quote(s)
+    } else {
+        s.clone()
+    }
+}
+
+priv fn encode_key(name: str) -> str {
+    if is_bare_key(name) {
+        name.clone()
+    } else {
+        quote(name)
+    }
+}
+
+priv fn make_pad(opts: Options, depth: u64) -> str {
+    let total = opts.indent * depth
+    let out = ""
+    for _ in 0..total {
+        out.push(" ")
+    }
+    out
+}
+
+priv fn make_bracket(opts: Options, len: u64, keyed: bool) -> str {
+    let out = "["
+    std.text.push_u64(mut out, len)
+    if keyed {
+        out.push(":")
+    }
+    out.push(opts.delimiter.bracket_symbol())
+    out.push("]")
+    out
+}
+
+priv fn format_field_list(fields: Vec<Field>, opts: Options) -> str {
+    let parts: Vec<str> = []
+    for f in fields {
+        match f.nested {
+            .None => parts.push(encode_key(f.name)),
+            .Some(nested) => {
+                let s = encode_key(f.name)
+                s.push("{")
+                s.push(format_field_list(nested, opts))
+                s.push("}")
+                parts.push(move s)
+            },
+        }
+    }
+    std.text.join(parts, opts.delimiter.symbol_str())
+}
+
+priv fn obj_has_key(entries: Vec<Entry>, key: str) -> bool {
+    for e in entries {
+        if e.key == key {
+            return true
+        }
+    }
+    false
+}
+
+priv fn obj_lookup(entries: Vec<Entry>, key: str) -> Value {
+    for e in entries {
+        if e.key == key {
+            return Value.copy_val(e.value)
+        }
+    }
+    .Null
+}
+
+priv fn same_key_set(a: Vec<Entry>, b: Vec<Entry>) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for e in a {
+        if !obj_has_key(b, e.key) {
+            return false
+        }
+    }
+    for e in b {
+        if !obj_has_key(a, e.key) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn tabular_fields(items: Vec<Value>) -> Option<Vec<Field>> {
+    if items.is_empty() {
+        return .None
+    }
+    let objs: Vec<Vec<Entry>> = []
+    for item in items {
+        match item {
+            .Object { entries } => {
+                if entries.is_empty() {
+                    return .None
+                }
+                let copy_entries: Vec<Entry> = []
+                for e in entries {
+                    copy_entries.push(Entry { key: e.key.clone(), value: Value.copy_val(e.value) })
+                }
+                objs.push(move copy_entries)
+            },
+            _ => return .None,
+        }
+    }
+    let first = objs[0]
+    for i in 1..objs.len() {
+        if !same_key_set(first, objs[i]) {
+            return .None
+        }
+    }
+    let fields: Vec<Field> = []
+    for e in first {
+        let col: Vec<Value> = []
+        let all_prim = true
+        for o in objs {
+            let v = obj_lookup(o, e.key)
+            if !is_primitive(v) {
+                all_prim = false
+            }
+            col.push(move v)
+        }
+        if all_prim {
+            fields.push(Field { name: e.key.clone(), nested: .None })
+        } else {
+            let nested = match tabular_fields(col) {
+                .Some(n) => n,
+                .None => return .None,
+            }
+            fields.push(Field { name: e.key.clone(), nested: .Some(move nested) })
+        }
+    }
+    .Some(move fields)
+}
+
+priv fn keyed_fields(entries: Vec<Entry>) -> Option<Vec<Field>> {
+    if entries.len() < 2 {
+        return .None
+    }
+    let vals: Vec<Value> = []
+    for e in entries {
+        vals.push(Value.copy_val(e.value))
+    }
+    tabular_fields(vals)
+}
+
+priv fn collect_cells(entries: Vec<Entry>, fields: Vec<Field>, opts: Options, mut out: Vec<str>) {
+    for f in fields {
+        let v = obj_lookup(entries, f.name)
+        match f.nested {
+            .None => out.push(encode_primitive(v, opts)),
+            .Some(nested) => {
+                if v is .Object { entries: sub } {
+                    collect_cells(sub, nested, opts, mut out)
+                }
+            },
+        }
+    }
+}
+
+priv fn encode_row(v: Value, fields: Vec<Field>, opts: Options) -> str {
+    let cells: Vec<str> = []
+    if v is .Object { entries } {
+        collect_cells(entries, fields, opts, mut cells)
+    }
+    std.text.join(cells, opts.delimiter.symbol_str())
+}
+
+priv fn encode_keyed_block(
+    head_prefix: str,
+    entries: Vec<Entry>,
+    fields: Vec<Field>,
+    opts: Options,
+    depth: u64,
+) -> Vec<str> {
+    let lines: Vec<str> = []
+    let head = head_prefix.clone()
+    head.push(make_bracket(opts, entries.len(), true))
+    head.push("{")
+    head.push(format_field_list(fields, opts))
+    head.push("}:")
+    lines.push(move head)
+    let row_pad = make_pad(opts, depth + 1)
+    for e in entries {
+        let line = row_pad.clone()
+        line.push(encode_key(e.key))
+        line.push(": ")
+        line.push(encode_row(e.value, fields, opts))
+        lines.push(move line)
+    }
+    lines
+}
+
+priv fn encode_root(v: Value, opts: Options) -> Vec<str> {
+    match v {
+        .Object { entries } => {
+            if entries.is_empty() {
+                return []
+            }
+            if keyed_fields(entries) is .Some(fields) {
+                return encode_keyed_block("", entries, fields, opts, 0)
+            }
+            encode_object_body(entries, opts, 0)
+        },
+        .Array { items } => encode_array(.None, items, opts, 0, true),
+        .Str { value } => {
+            // Section 7.2: root string starting with U+FEFF must be quoted.
+            if value.starts_with("\u{feff}") {
+                return [quote(value)]
+            }
+            [encode_string(value, opts)]
+        },
+        _ => [encode_primitive(v, opts)],
+    }
+}
+
+priv fn encode_object_body(entries: Vec<Entry>, opts: Options, depth: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    for e in entries {
+        let more = encode_field(e.key, e.value, opts, depth)
+        for line in more {
+            out.push(line.clone())
+        }
+    }
+    out
+}
+
+priv fn encode_field(name: str, v: Value, opts: Options, depth: u64) -> Vec<str> {
+    let pad = make_pad(opts, depth)
+    let key = encode_key(name)
+    match v {
+        .Array { items } => encode_array(.Some(key), items, opts, depth, true),
+        .Object { entries } => {
+            if entries.is_empty() {
+                let line = pad.clone()
+                line.push(key)
+                line.push(":")
+                return [move line]
+            }
+            if keyed_fields(entries) is .Some(fields) {
+                let prefix = pad.clone()
+                prefix.push(key)
+                return encode_keyed_block(prefix, entries, fields, opts, depth)
+            }
+            let out: Vec<str> = []
+            let head = pad.clone()
+            head.push(key)
+            head.push(":")
+            out.push(move head)
+            let body = encode_object_body(entries, opts, depth + 1)
+            for line in body {
+                out.push(line.clone())
+            }
+            out
+        },
+        _ => {
+            let line = pad.clone()
+            line.push(key)
+            line.push(": ")
+            line.push(encode_primitive(v, opts))
+            [move line]
+        },
+    }
+}
+
+priv fn encode_array(
+    key: Option<str>,
+    items: Vec<Value>,
+    opts: Options,
+    depth: u64,
+    allow_tabular: bool,
+) -> Vec<str> {
+    let pad = make_pad(opts, depth)
+    if items.is_empty() {
+        let line = pad.clone()
+        if key is .Some(k) {
+            line.push(k)
+            line.push(": []")
+        } else {
+            line.push("[]")
+        }
+        return [move line]
+    }
+    let prefix = match key {
+        .Some(k) => k,
+        .None => "",
+    }
+    let bracket = make_bracket(opts, items.len(), false)
+    let all_prim = for item in items {
+        if !is_primitive(item) {
+            break false
+        }
+    } else {
+        true
+    }
+    if all_prim {
+        let vals: Vec<str> = []
+        for item in items {
+            vals.push(encode_primitive(item, opts))
+        }
+        let line = pad.clone()
+        line.push(prefix)
+        line.push(bracket)
+        line.push(": ")
+        line.push(std.text.join(vals, opts.delimiter.symbol_str()))
+        return [move line]
+    }
+    if allow_tabular {
+        if tabular_fields(items) is .Some(fields) {
+            let out: Vec<str> = []
+            let head = pad.clone()
+            head.push(prefix)
+            head.push(bracket)
+            head.push("{")
+            head.push(format_field_list(fields, opts))
+            head.push("}:")
+            out.push(move head)
+            let row_pad = make_pad(opts, depth + 1)
+            for item in items {
+                let row = row_pad.clone()
+                row.push(encode_row(item, fields, opts))
+                out.push(move row)
+            }
+            return out
+        }
+    }
+    let out: Vec<str> = []
+    let head = pad.clone()
+    head.push(prefix)
+    head.push(bracket)
+    head.push(":")
+    out.push(move head)
+    for item in items {
+        let sub = encode_list_item(item, opts, depth + 1)
+        for line in sub {
+            out.push(line.clone())
+        }
+    }
+    out
+}
+
+priv fn encode_list_item(v: Value, opts: Options, depth: u64) -> Vec<str> {
+    let pad = make_pad(opts, depth)
+    match v {
+        .Array { items } => {
+            if items.is_empty() {
+                let line = pad.clone()
+                line.push("- ")
+                line.push(make_bracket(opts, 0, false))
+                line.push(":")
+                return [move line]
+            }
+            hyphenate(encode_array(.None, items, opts, depth, false), opts, depth, depth)
+        },
+        .Object { entries } => {
+            if entries.is_empty() {
+                let line = pad.clone()
+                line.push("-")
+                return [move line]
+            }
+            let first = entries[0]
+            let lines = hyphenate(
+                encode_field(first.key, first.value, opts, depth + 1),
+                opts,
+                depth,
+                depth + 1,
+            )
+            for i in 1..entries.len() {
+                let more = encode_field(entries[i].key, entries[i].value, opts, depth + 1)
+                for line in more {
+                    lines.push(line.clone())
+                }
+            }
+            lines
+        },
+        _ => {
+            let line = pad.clone()
+            line.push("- ")
+            line.push(encode_primitive(v, opts))
+            [move line]
+        },
+    }
+}
+
+priv fn hyphenate(lines: Vec<str>, opts: Options, marker_depth: u64, head_depth: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let head = if lines.is_empty() { "" } else { lines[0] }
+    let skip = opts.indent * head_depth
+    let rest = if skip <= head.len() { head[skip..head.len()] } else { "" }
+    let first = make_pad(opts, marker_depth)
+    first.push("- ")
+    first.push(rest)
+    out.push(move first)
+    for i in 1..lines.len() {
+        out.push(lines[i].clone())
+    }
+    out
+}
+
+test "toon large integral floats print as exact integers" {
+    assert encode_scalar(.Num { value: 9_007_199_254_740_992.0 }) == "9007199254740992"
+    assert encode_scalar(.Num { value: 9_007_199_254_740_994.0 }) == "9007199254740994"
+    assert encode_scalar(.Num { value: 1e16 }) == "10000000000000000"
+    assert encode_scalar(.Num { value: std.f64.pow(2.0, 63.0) }) == "9223372036854775808"
+    assert encode_scalar(.Num { value: -std.f64.pow(2.0, 63.0) }) == "-9223372036854775808"
+    assert encode_scalar(.Num { value: 1e20 }) == "100000000000000000000"
+    assert encode_scalar(.Num { value: 9.999_999_999_999_998e20 }) == "999999999999999737856"
+    assert encode_scalar(.Num { value: 1e21 }) == "1e+21"
+    assert encode_scalar(.Num { value: -1e21 }) == "-1e+21"
+    assert encode_scalar(.Num { value: -0.0 }) == "0"
+    assert encode_scalar(.Num { value: 1e-6 }) == "0.000001"
+    assert encode_scalar(.Num { value: 1e-7 }) == "1e-07"
+    assert encode_scalar(.Num { value: 1.5e-10 }) == "1.5e-10"
+    assert encode_scalar(.Num { value: std.f64.NAN }) == "null"
+    assert encode_scalar(.Num { value: std.f64.INFINITY }) == "null"
+}
+
+test "toon js dialect exponent and integral floats" {
+    let js_opts = Options { dialect: .ToonJs2 }
+    assert encode_scalar_with(.Num { value: 1e-7 }, js_opts) == "1e-7"
+    assert encode_scalar_with(.Num { value: 1e21 }, js_opts) == "1e+21"
+    assert encode_scalar_with(.Num { value: std.f64.pow(2.0, 63.0) }, js_opts) == "9223372036854776000"
+    assert encode_scalar_with(.Str { value: "## Intent" }, js_opts) == "## Intent"
+    assert encode_scalar_with(.Str { value: "+1" }, js_opts) == "+1"
+    assert encode_scalar(.Str { value: "#x" }) == "\"#x\""
+    assert encode_scalar(.Str { value: "+1" }) == "\"+1\""
+}

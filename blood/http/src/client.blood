@@ -1,0 +1,317 @@
+/// Blocking HTTP client for AXI tools built on Blood's first-party `http` package.
+///
+/// * Registers the bearer token with `axi_toolkit.redact.Boundary` so it cannot reach output.
+/// * Refuses plain `http://` (any scheme case) unless `allow_insecure()` is explicitly called.
+/// * Maps every HTTP/transport failure onto `AxiError` with the closed `CODES` set and a
+///   redacted message.
+///
+/// Note on TLS: Blood's own release notes warn that its pure-Blood `tls.Unaudited` and
+/// `std.crypto` are unaudited. Production tools using HTTPS should provide an audited TLS
+/// layer (such as `tls.awslc`) at `main`; this module delegates transport to `http.Client`.
+namespace axi_toolkit.http
+
+pub const CODE_INSECURE_URL: str = "INSECURE_URL"
+pub const CODE_BAD_RESPONSE: str = "BAD_RESPONSE"
+pub const CODE_HTTP_UNAUTHORIZED: str = "HTTP_UNAUTHORIZED"
+pub const CODE_HTTP_FORBIDDEN: str = "HTTP_FORBIDDEN"
+pub const CODE_HTTP_NOT_FOUND: str = "HTTP_NOT_FOUND"
+pub const CODE_HTTP_ERROR: str = "HTTP_ERROR"
+
+/// Every literal error code this module produces, for a tool's fault table.
+pub fn codes() -> Vec<str> {
+    [
+        CODE_INSECURE_URL,
+        CODE_BAD_RESPONSE,
+        CODE_HTTP_UNAUTHORIZED,
+        CODE_HTTP_FORBIDDEN,
+        CODE_HTTP_NOT_FOUND,
+        CODE_HTTP_ERROR,
+    ]
+}
+
+pub struct Header {
+    pub name: str
+    pub value: str
+}
+
+/// Client bound to one base URL and one bearer credential.
+pub struct Client {
+    priv base_url: str
+    priv token: str
+    priv timeout_ms: u64 = 10_000
+    priv insecure_allowed: bool = false
+    priv headers: Vec<Header> = []
+}
+
+priv fn trim_trailing_slashes(s: str) -> str {
+    let end = s.len()
+    while end > 0u64 && s.byte(end - 1) == '/' {
+        end -= 1
+    }
+    s[0..end].clone()
+}
+
+priv fn trim_leading_slashes(s: str) -> str {
+    let start: u64 = 0
+    while start < s.len() && s.byte(start) == '/' {
+        start += 1
+    }
+    s[start..s.len()].clone()
+}
+
+priv fn is_cleartext_http(url: str) -> bool {
+    std.text.ascii_lower_str(url).starts_with("http://")
+}
+
+/// Create a client for `base_url` with bearer `token`, registering `token` with `Boundary`.
+pub fn Client.new(base_url: str, token: str) -> Client needs { axi_toolkit.redact.Boundary } {
+    axi_toolkit.redact.register_secret(token)
+    Client {
+        base_url: trim_trailing_slashes(base_url),
+        token: token.clone(),
+    }
+}
+
+/// Create a client from `envconfig.load`'s result.
+pub fn Client.from_credentials(
+    c: axi_toolkit.envconfig.Credentials,
+) -> Client needs { axi_toolkit.redact.Boundary } {
+    let ms_f = (if c.timeout > 0.001 { c.timeout } else { 0.001 }) * 1000.0
+    let ms = std.f64.round(ms_f).to_u64()
+    Client.new(c.base_url, c.token).with_timeout_ms(if ms > 0u64 { ms } else { 1u64 })
+}
+
+pub fn Client.with_timeout_ms(move c: Client, ms: u64) -> Client {
+    Client { timeout_ms: ms, ..move c }
+}
+
+/// Permit plain `http://` base URLs (for local services or tests).
+pub fn Client.allow_insecure(move c: Client) -> Client {
+    Client { insecure_allowed: true, ..move c }
+}
+
+/// Attach an extra header to every request.
+pub fn Client.with_header(move c: Client, name: str, value: str) -> Client {
+    c.headers.push(Header { name: name.clone(), value: value.clone() })
+    c
+}
+
+/// `GET path` and return the response body.
+pub fn Client.get(
+    c: Client,
+    path: str,
+) -> str needs { http.Client, axi_toolkit.redact.Boundary } fails { axi_toolkit.errors.AxiError } {
+    request(c, .Get, path, .None)?
+}
+
+/// `POST path` with a JSON body and return the response body.
+pub fn Client.post_json(
+    c: Client,
+    path: str,
+    body: str,
+) -> str needs { http.Client, axi_toolkit.redact.Boundary } fails { axi_toolkit.errors.AxiError } {
+    request(c, .Post, path, .Some(body.clone()))?
+}
+
+priv fn take_chars(s: str, max_chars: u64) -> str {
+    let count: u64 = 0
+    let i: u64 = 0
+    while i < s.len() && count < max_chars {
+        i += std.text.decode_char(s, i).len
+        count += 1
+    }
+    s[0..i].clone()
+}
+
+/// Map an HTTP error status code to the corresponding `AxiError` kind and closed literal code.
+pub fn status_error(
+    code: u16,
+    url: str,
+    detail: str,
+) -> axi_toolkit.errors.AxiError needs { axi_toolkit.redact.Boundary } {
+    let cleaned = axi_toolkit.redact.redact(detail.trim())
+    let snippet = take_chars(cleaned, 200u64)
+    let tail = if snippet.is_empty() { "" } else { ": $snippet" }
+    let msg = axi_toolkit.redact.redact("$url answered $code$tail")
+    match code {
+        401u16 => axi_toolkit.errors.AxiError.auth_failed(msg).with_code(CODE_HTTP_UNAUTHORIZED),
+        403u16 => axi_toolkit.errors.AxiError.forbidden(msg).with_code(CODE_HTTP_FORBIDDEN),
+        404u16 => axi_toolkit.errors.AxiError.not_found(msg).with_code(CODE_HTTP_NOT_FOUND),
+        _ => axi_toolkit.errors.AxiError.api(msg).with_code(CODE_HTTP_ERROR),
+    }
+}
+
+priv fn request(
+    c: Client,
+    method: http.Method,
+    path: str,
+    body: Option<str>,
+) -> str needs { http.Client, axi_toolkit.redact.Boundary } fails { axi_toolkit.errors.AxiError } {
+    if is_cleartext_http(c.base_url) && !c.insecure_allowed {
+        fail axi_toolkit.errors.AxiError.config("refusing to send a credential over plain http")
+            .with_code(CODE_INSECURE_URL)
+    }
+    let clean_path = trim_leading_slashes(path)
+    let url = "${c.base_url}/$clean_path"
+    let timeout = http.ClientTimeout {
+        connect_ms: c.timeout_ms,
+        headers_ms: c.timeout_ms,
+        total_ms: c.timeout_ms,
+        idle_ms: c.timeout_ms,
+    }
+    let req = http.ClientRequest.new(method, url).with_timeout(timeout)
+    req = try {
+        req.with_bearer(c.token)?
+    } catch {
+        _ => fail axi_toolkit.errors.AxiError.config("invalid bearer token header")
+            .with_code(axi_toolkit.envconfig.CODE_BAD_TOKEN),
+    }
+    req = try {
+        req.with_header("Accept", "application/json")?
+    } catch {
+        _ => fail axi_toolkit.errors.AxiError.config("invalid Accept header"),
+    }
+    for h in c.headers {
+        req = try {
+            req.with_header(h.name, h.value)?
+        } catch {
+            _ => fail axi_toolkit.errors.AxiError.config("invalid request header: ${h.name}"),
+        }
+    }
+    if body is .Some(b) {
+        req = req.with_json_body(b)
+    }
+
+    let resp = try {
+        http.Client.execute(req)?
+    } catch {
+        err => match err {
+            .Response { status, body: err_body, .. } => {
+                let detail = std.sys.decode_utf8_lossy(err_body)
+                fail status_error(status, url, detail)
+            },
+            other => {
+                let desc = axi_toolkit.redact.redact(other.describe())
+                let safe_url = axi_toolkit.redact.redact(url)
+                fail axi_toolkit.errors.AxiError.connection_failed(
+                    "could not reach $safe_url: $desc",
+                )
+            },
+        },
+    }
+
+    if resp.status >= 400u16 {
+        let detail = std.sys.decode_utf8_lossy(resp.body)
+        fail status_error(resp.status, url, detail)
+    }
+
+    try {
+        resp.text()?
+    } catch {
+        err => {
+            let desc = axi_toolkit.redact.redact(err.describe())
+            let safe_url = axi_toolkit.redact.redact(url)
+            fail axi_toolkit.errors.AxiError.connection_failed(
+                "reading the response from $safe_url failed: $desc",
+            )
+        },
+    }
+}
+
+test "http get sends bearer token and returns body" {
+    provide {
+        axi_toolkit.redact.Boundary.Live,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+    } {
+        http.ClientStubCtrl.on_get("/v1/x", 200u16, "{\"ok\":true}")
+        let client = Client.new("http://host.example.com", "http-test-token-abcdef").allow_insecure()
+        let body = client.get("/v1/x")?
+        assert body == "{\"ok\":true}"
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 1u64
+        assert reqs[0].headers.get("Authorization") == .Some("Bearer http-test-token-abcdef")
+        assert reqs[0].headers.get("Accept") == .Some("application/json")
+    }
+}
+
+test "http cleartext guard refuses plain http regardless of scheme case" {
+    provide {
+        axi_toolkit.redact.Boundary.Live,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+    } {
+        let bases: Vec<str> = [
+            "http://host.example.com",
+            "HTTP://host.example.com",
+            "Http://host.example.com",
+            "hTTp://host.example.com",
+        ]
+        for base in bases {
+            let client = Client.new(base, "http-test-token-abcdef")
+            let res = try client.get("/")
+            assert res is .Err(e) && e.code == .Some(CODE_INSECURE_URL)
+        }
+        assert http.ClientStubCtrl.request_count() == 0u64
+        assert !is_cleartext_http("éééé")
+
+        // Uppercase HTTPS passes the cleartext guard.
+        http.ClientStubCtrl.on_get("/ok", 200u16, "yes")
+        let ok_https = Client.new("HTTPS://host.example.com", "http-test-token-abcdef").get("/ok")?
+        assert ok_https == "yes"
+
+        // Mixed-case http succeeds when allow_insecure() is set.
+        let ok_mixed = Client.new("HtTp://host.example.com", "http-test-token-abcdef")
+            .allow_insecure()
+            .get("/ok")?
+        assert ok_mixed == "yes"
+    }
+}
+
+test "http statuses map to error kinds closed codes and redact echoed tokens" {
+    provide {
+        axi_toolkit.redact.Boundary.Live,
+        http.Client.Stub(http.ClientStubConfig.empty()),
+    } {
+        let token = "http-echoed-token-123456"
+        http.ClientStubCtrl.on_get("/s401", 401u16, "bad $token")
+        http.ClientStubCtrl.on_get("/s403", 403u16, "denied")
+        http.ClientStubCtrl.on_get("/s404", 404u16, "missing")
+        http.ClientStubCtrl.on_get("/s500", 500u16, "oops")
+        http.ClientStubCtrl.on_get("/s418", 418u16, "teapot")
+        http.ClientStubCtrl.on_error(.Get, .Exact { path: "/down" }, .Connect { detail: "refused" })
+
+        let client = Client.new("https://host.example.com", token)
+
+        let r401 = try client.get("/s401")
+        assert r401 is .Err(e401)
+            && e401.kind == .AuthFailed
+            && e401.code == .Some(CODE_HTTP_UNAUTHORIZED)
+            && !e401.message.contains(token)
+            && e401.message.contains("<redacted>")
+
+        let r403 = try client.get("/s403")
+        assert r403 is .Err(e403)
+            && e403.kind == .Forbidden
+            && e403.code == .Some(CODE_HTTP_FORBIDDEN)
+
+        let r404 = try client.get("/s404")
+        assert r404 is .Err(e404)
+            && e404.kind == .NotFound
+            && e404.code == .Some(CODE_HTTP_NOT_FOUND)
+
+        let r500 = try client.get("/s500")
+        assert r500 is .Err(e500)
+            && e500.kind == .Api
+            && e500.code == .Some(CODE_HTTP_ERROR)
+
+        let r418 = try client.get("/s418")
+        assert r418 is .Err(e418)
+            && e418.kind == .Api
+            && e418.code == .Some(CODE_HTTP_ERROR)
+
+        let rdown = try client.get("/down")
+        assert rdown is .Err(edown) && edown.kind == .ConnectionFailed
+
+        let all_codes = codes()
+        assert all_codes.len() == 6u64
+    }
+}

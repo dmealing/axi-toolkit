@@ -1,0 +1,118 @@
+/// End-to-end dispatcher tests mirroring `rust/tests/dispatch.rs`.
+namespace axi_toolkit.cli
+
+priv fn demo_app() -> AppSpec {
+    AppSpec {
+        bin: "demo-axi",
+        version: "1.2.3",
+        noun: .Some("item"),
+        summary: "A demo tool.",
+        commands: [
+            CommandSpec {
+                name: "show",
+                aliases: ["get"],
+                usage: "show <id> [--full] [--limit <n>]",
+                flags: [FlagSpec.bool_flag("--full"), FlagSpec.uint_flag("--limit")],
+                min_positionals: 1,
+                max_positionals: 1,
+            },
+            CommandSpec.new("leak", "leak"),
+            CommandSpec.new("boom", "boom"),
+        ],
+        globals: [FlagSpec.text_flag("--profile", "<name>")],
+    }
+}
+
+priv struct DemoState {
+    profile: Option<str> = .None
+}
+
+priv layer DemoHandlers: Handlers {
+    let state: std.sync.Mutex<DemoState> = std.sync.Mutex.new(DemoState {})
+
+    fn home() -> Option<Result<str, axi_toolkit.errors.AxiError>> {
+        .None
+    }
+
+    fn resolve_context(globals: Parsed) fails { axi_toolkit.errors.AxiError } {
+        let prof = globals.text_val("--profile")
+        state.with { mut s => s.profile = prof.clone() }
+    }
+
+    fn command(command: CommandSpec, args: Parsed) -> str fails { axi_toolkit.errors.AxiError } {
+        match command.name {
+            "show" => {
+                let id = args.positional(0) ?? ""
+                let full = if args.bool_val("--full") { "true" } else { "false" }
+                let limit = match args.uint_val("--limit") {
+                    .Some(n) => "$n",
+                    .None => "none",
+                }
+                let profile = state.with { mut s =>
+                    match s.profile {
+                        .Some(p) => p.clone(),
+                        .None => "none",
+                    }
+                }
+                "id: $id\nfull: $full\nlimit: $limit\nprofile: $profile"
+            },
+            "leak" => "token: leaky-dispatch-secret-12345",
+            _ => fail axi_toolkit.errors.AxiError.not_found("no such thing")
+                .and_recover(
+                    axi_toolkit.errors.Recovery.run(["show", "1"])
+                        .with_purpose("to see one that exists"),
+                ),
+        }
+    }
+}
+
+priv fn exec_demo(words: Vec<str>) -> (str, u8) needs { axi_toolkit.redact.Boundary } {
+    provide { std.sys.Stdio.Capture, DemoHandlers } {
+        let code = execute(demo_app(), words, axi_toolkit.render.view.Views.default())
+        let out = (try std.sys.Stdio.Capture.stdout_text()).ok() ?? ""
+        (move out, code)
+    }
+}
+
+test "dispatch flags positionals aliases and optional noun" {
+    provide { axi_toolkit.redact.Boundary.Live } {
+        let want = "id: 7\nfull: true\nlimit: 3\nprofile: work\n"
+        let r1 = exec_demo(["show", "7", "--full", "--limit", "3", "--profile", "work"])
+        assert r1.0 == want && r1.1 == 0u8
+        let r2 = exec_demo(["item", "get", "--profile=work", "7", "--limit=3", "--full"])
+        assert r2.0 == want && r2.1 == 0u8
+    }
+}
+
+test "dispatch help version usage errors failure and redaction" {
+    provide { axi_toolkit.redact.Boundary.Live } {
+        let h = exec_demo(["--help"])
+        assert h.1 == 0u8
+        assert h.0.starts_with("usage: demo-axi ")
+        assert h.0.ends_with("\n")
+        assert exec_demo(["--version"]) == ("1.2.3\n", 0u8)
+        assert exec_demo(["show", "--help"]).0.contains("show <id>")
+        assert exec_demo([]).0 == h.0
+
+        let bad_cases: Vec<Vec<str>> = [
+            ["nope"],
+            ["show"],
+            ["show", "1", "--limit", "x"],
+            ["--full", "show"],
+            ["show", "1", "--wat"],
+        ]
+        for words in bad_cases {
+            let r = exec_demo(words)
+            assert r.1 == 2u8
+            assert r.0.starts_with("error: ")
+        }
+
+        let boom = exec_demo(["boom"])
+        assert boom.1 == 1u8
+        assert boom.0.contains("error: no such thing")
+        assert boom.0.contains("Run `demo-axi show 1` to see one that exists")
+
+        axi_toolkit.redact.register_secret("leaky-dispatch-secret-12345")
+        assert exec_demo(["leak"]) == ("token: <redacted>\n", 0u8)
+    }
+}

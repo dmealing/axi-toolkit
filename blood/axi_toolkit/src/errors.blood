@@ -1,0 +1,698 @@
+/// The AXI error contract: a code, a fault class, and recovery carried as data.
+namespace axi_toolkit.errors
+
+pub const EXIT_OK: i32 = 0
+pub const EXIT_ERROR: i32 = 1
+pub const EXIT_USAGE: i32 = 2
+
+pub const CODE_VALIDATION_ERROR: str = "VALIDATION_ERROR"
+pub const CODE_UNSUPPORTED: str = "UNSUPPORTED"
+
+pub const CLASS_USAGE: str = "usage"
+pub const CLASS_CONFIG: str = "config"
+pub const CLASS_TRANSPORT: str = "transport"
+pub const CLASS_AUTH: str = "auth"
+pub const CLASS_PERMISSION: str = "permission"
+pub const CLASS_NOT_FOUND: str = "not_found"
+pub const CLASS_REFUSED: str = "refused"
+pub const CLASS_INTERNAL: str = "internal"
+pub const CLASS_UNCLASSIFIED: str = "unclassified"
+
+pub const TOOL_SLOT: str = "{tool}"
+
+pub const DEFAULT_RUN_LEAD: str = "Run"
+pub const DEFAULT_RETRY_LEAD: str = "Run the command again with"
+pub const DEFAULT_SEPARATOR: str = " "
+
+/// Every class a reachable code may declare.
+pub fn classes() -> Vec<str> {
+    [
+        CLASS_USAGE,
+        CLASS_CONFIG,
+        CLASS_TRANSPORT,
+        CLASS_AUTH,
+        CLASS_PERMISSION,
+        CLASS_NOT_FOUND,
+        CLASS_REFUSED,
+        CLASS_INTERNAL,
+    ]
+}
+
+/// The five recovery kinds as written in the wire form.
+pub fn kinds() -> Vec<str> {
+    ["run", "retry", "set_env", "choose", "note"]
+}
+
+/// One `(code, class)` entry in a tool's fault table.
+pub struct FaultEntry {
+    pub code: str
+    pub class: str
+}
+
+/// Look up `code` in `table`, failing closed to `CLASS_UNCLASSIFIED`.
+pub fn fault_class(code: Option<str>, table: Vec<FaultEntry>) -> str {
+    let target = match code {
+        .Some(c) => c,
+        .None => "",
+    }
+    for entry in table {
+        if entry.code == target {
+            return entry.class.clone()
+        }
+    }
+    CLASS_UNCLASSIFIED
+}
+
+/// Failure when validating or parsing a `Recovery`.
+pub struct RecoveryError {
+    pub message: str
+}
+
+/// One suggested next step, as data.
+@derive(Eq)
+pub enum Recovery {
+    Run {
+        args: Vec<str>
+        purpose: str
+        lead: str
+        separator: str
+    }
+    Retry {
+        fragment: str
+        purpose: str
+        lead: str
+        separator: str
+    }
+    SetEnv {
+        variable: str
+        describes: str
+        example: str
+        reference: str
+    }
+    Choose {
+        label: str
+        values: Vec<str>
+    }
+    Note {
+        text: str
+    }
+}
+
+pub fn Recovery.copy_rec(r: Recovery) -> Recovery {
+    match r {
+        .Run { args, purpose, lead, separator } => {
+            let a: Vec<str> = []
+            for s in args {
+                a.push(s.clone())
+            }
+            .Run {
+                args: move a,
+                purpose: purpose.clone(),
+                lead: lead.clone(),
+                separator: separator.clone(),
+            }
+        },
+        .Retry { fragment, purpose, lead, separator } => .Retry {
+            fragment: fragment.clone(),
+            purpose: purpose.clone(),
+            lead: lead.clone(),
+            separator: separator.clone(),
+        },
+        .SetEnv { variable, describes, example, reference } => .SetEnv {
+            variable: variable.clone(),
+            describes: describes.clone(),
+            example: example.clone(),
+            reference: reference.clone(),
+        },
+        .Choose { label, values } => {
+            let vs: Vec<str> = []
+            for v in values {
+                vs.push(v.clone())
+            }
+            .Choose { label: label.clone(), values: move vs }
+        },
+        .Note { text } => .Note { text: text.clone() },
+    }
+}
+
+pub fn copy_recoveries(xs: Vec<Recovery>) -> Vec<Recovery> {
+    let out: Vec<Recovery> = []
+    for r in xs {
+        out.push(Recovery.copy_rec(r))
+    }
+    out
+}
+
+/// Validate a note's text: non-empty and no `{...}` placeholder other than `{tool}`.
+pub fn check_note(text: str) fails { RecoveryError } {
+    if text.is_empty() {
+        fail RecoveryError { message: "a note recovery carries text" }
+    }
+    let pos: u64 = 0
+    while pos < text.len() {
+        let open = match (try text.find_from("{", pos)).ok() {
+            .Some(i) => i,
+            .None => break,
+        }
+        let close = match (try text.find_from("}", open)).ok() {
+            .Some(i) => i,
+            .None => break,
+        }
+        let span = text[open..close + 1]
+        if span != TOOL_SLOT {
+            fail RecoveryError {
+                message: "a note may write {tool} and no other placeholder; found $span",
+            }
+        }
+        pos = close + 1
+    }
+}
+
+pub fn Recovery.run(move args: Vec<str>) -> Recovery {
+    assert !args.is_empty()
+    .Run {
+        args: move args,
+        purpose: "",
+        lead: DEFAULT_RUN_LEAD,
+        separator: DEFAULT_SEPARATOR,
+    }
+}
+
+pub fn Recovery.retry(fragment: str) -> Recovery {
+    assert !fragment.is_empty()
+    .Retry {
+        fragment: fragment.clone(),
+        purpose: "",
+        lead: DEFAULT_RETRY_LEAD,
+        separator: DEFAULT_SEPARATOR,
+    }
+}
+
+pub fn Recovery.set_env(variable: str, describes: str) -> Recovery {
+    assert !variable.is_empty() && !describes.is_empty()
+    .SetEnv {
+        variable: variable.clone(),
+        describes: describes.clone(),
+        example: "",
+        reference: "",
+    }
+}
+
+pub fn Recovery.choose(label: str, move values: Vec<str>) -> Recovery {
+    assert !label.is_empty() && !values.is_empty()
+    .Choose { label: label.clone(), values: move values }
+}
+
+pub fn Recovery.note(text: str) -> Recovery fails { RecoveryError } {
+    check_note(text)?
+    .Note { text: text.clone() }
+}
+
+/// Construct a note directly without placeholder validation (used by CLI usage hints).
+pub fn Recovery.raw_note(text: str) -> Recovery {
+    .Note { text: text.clone() }
+}
+
+pub fn Recovery.with_purpose(move r: Recovery, text: str) -> Recovery {
+    match move r {
+        .Run { args, lead, separator, .. } => .Run {
+            args: move args,
+            purpose: text.clone(),
+            lead: move lead,
+            separator: move separator,
+        },
+        .Retry { fragment, lead, separator, .. } => .Retry {
+            fragment: move fragment,
+            purpose: text.clone(),
+            lead: move lead,
+            separator: move separator,
+        },
+        other => move other,
+    }
+}
+
+pub fn Recovery.with_lead(move r: Recovery, text: str) -> Recovery {
+    match move r {
+        .Run { args, purpose, separator, .. } => .Run {
+            args: move args,
+            purpose: move purpose,
+            lead: text.clone(),
+            separator: move separator,
+        },
+        .Retry { fragment, purpose, separator, .. } => .Retry {
+            fragment: move fragment,
+            purpose: move purpose,
+            lead: text.clone(),
+            separator: move separator,
+        },
+        other => move other,
+    }
+}
+
+pub fn Recovery.with_separator(move r: Recovery, text: str) -> Recovery {
+    match move r {
+        .Run { args, purpose, lead, .. } => .Run {
+            args: move args,
+            purpose: move purpose,
+            lead: move lead,
+            separator: text.clone(),
+        },
+        .Retry { fragment, purpose, lead, .. } => .Retry {
+            fragment: move fragment,
+            purpose: move purpose,
+            lead: move lead,
+            separator: text.clone(),
+        },
+        other => move other,
+    }
+}
+
+pub fn Recovery.with_example(move r: Recovery, text: str) -> Recovery {
+    match move r {
+        .SetEnv { variable, describes, reference, .. } => .SetEnv {
+            variable: move variable,
+            describes: move describes,
+            example: text.clone(),
+            reference: move reference,
+        },
+        other => move other,
+    }
+}
+
+pub fn Recovery.with_reference(move r: Recovery, text: str) -> Recovery {
+    match move r {
+        .SetEnv { variable, describes, example, .. } => .SetEnv {
+            variable: move variable,
+            describes: move describes,
+            example: move example,
+            reference: text.clone(),
+        },
+        other => move other,
+    }
+}
+
+pub fn Recovery.kind_name(r: Recovery) -> str {
+    match r {
+        .Run { .. } => "run",
+        .Retry { .. } => "retry",
+        .SetEnv { .. } => "set_env",
+        .Choose { .. } => "choose",
+        .Note { .. } => "note",
+    }
+}
+
+pub fn Recovery.mentions_tool(r: Recovery) -> bool {
+    match r {
+        .Run { .. } => true,
+        .Note { text } => text.contains(TOOL_SLOT),
+        _ => false,
+    }
+}
+
+priv fn push_set(
+    mut out: Vec<axi_toolkit.toon.Entry>,
+    name: str,
+    val: str,
+    unset: str,
+) {
+    if val != unset {
+        out.push(axi_toolkit.toon.Entry {
+            key: name.clone(),
+            value: .Str { value: val.clone() },
+        })
+    }
+}
+
+/// Wire form matching Python's `Recovery.as_dict()`.
+pub fn Recovery.to_value(r: Recovery) -> axi_toolkit.toon.Value {
+    let out: Vec<axi_toolkit.toon.Entry> = [
+        axi_toolkit.toon.Entry {
+            key: "kind",
+            value: .Str { value: r.kind_name() },
+        },
+    ]
+    match r {
+        .Run { args, purpose, lead, separator } => {
+            out.push(axi_toolkit.toon.Entry {
+                key: "args",
+                value: axi_toolkit.toon.Value.str_array(args),
+            })
+            out.push(axi_toolkit.toon.Entry {
+                key: "lead",
+                value: .Str { value: lead.clone() },
+            })
+            push_set(mut out, "purpose", purpose, "")
+            push_set(mut out, "separator", separator, DEFAULT_SEPARATOR)
+        },
+        .Retry { fragment, purpose, lead, separator } => {
+            push_set(mut out, "fragment", fragment, "")
+            out.push(axi_toolkit.toon.Entry {
+                key: "lead",
+                value: .Str { value: lead.clone() },
+            })
+            push_set(mut out, "purpose", purpose, "")
+            push_set(mut out, "separator", separator, DEFAULT_SEPARATOR)
+        },
+        .SetEnv { variable, describes, example, reference } => {
+            push_set(mut out, "describes", describes, "")
+            push_set(mut out, "example", example, "")
+            push_set(mut out, "reference", reference, "")
+            push_set(mut out, "variable", variable, "")
+        },
+        .Choose { label, values } => {
+            push_set(mut out, "label", label, "")
+            out.push(axi_toolkit.toon.Entry {
+                key: "values",
+                value: axi_toolkit.toon.Value.str_array(values),
+            })
+        },
+        .Note { text } => push_set(mut out, "text", text, ""),
+    }
+    .Object { entries: move out }
+}
+
+priv fn expect_str(field_name: str, v: axi_toolkit.toon.Value) -> str fails { RecoveryError } {
+    match v {
+        .Str { value } => value.clone(),
+        _ => fail RecoveryError { message: "recovery field $field_name is a string" },
+    }
+}
+
+priv fn expect_strs(field_name: str, v: axi_toolkit.toon.Value) -> Vec<str> fails { RecoveryError } {
+    match v {
+        .Array { items } => {
+            let out: Vec<str> = []
+            for item in items {
+                out.push(expect_str(field_name, item)?)
+            }
+            out
+        },
+        _ => fail RecoveryError { message: "recovery field $field_name is a list of strings" },
+    }
+}
+
+priv fn str_in(needle: str, hay: Vec<str>) -> bool {
+    for h in hay {
+        if h == needle {
+            return true
+        }
+    }
+    false
+}
+
+/// Rebuild a `Recovery` from wire-form `Value` (or hand-written JSON).
+pub fn Recovery.from_value(value: axi_toolkit.toon.Value) -> Recovery fails { RecoveryError } {
+    let entries = match value {
+        .Object { entries } => entries,
+        _ => fail RecoveryError { message: "a recovery is an object" },
+    }
+    let kind: str = ""
+    let args: Vec<str> = []
+    let fragment: str = ""
+    let purpose: str = ""
+    let lead: Option<str> = .None
+    let separator: Option<str> = .None
+    let variable: str = ""
+    let describes: str = ""
+    let example: str = ""
+    let reference: str = ""
+    let label: str = ""
+    let values: Vec<str> = []
+
+    for e in entries {
+        match e.key {
+            "kind" => kind = expect_str("kind", e.value)?,
+            "args" => args = expect_strs("args", e.value)?,
+            "values" => values = expect_strs("values", e.value)?,
+            "text" | "fragment" => fragment = expect_str(e.key, e.value)?,
+            "purpose" => purpose = expect_str("purpose", e.value)?,
+            "lead" => lead = .Some(expect_str("lead", e.value)?),
+            "separator" => separator = .Some(expect_str("separator", e.value)?),
+            "variable" => variable = expect_str("variable", e.value)?,
+            "describes" => describes = expect_str("describes", e.value)?,
+            "example" => example = expect_str("example", e.value)?,
+            "reference" => reference = expect_str("reference", e.value)?,
+            "label" => label = expect_str("label", e.value)?,
+            other => fail RecoveryError { message: "unknown recovery field: $other" },
+        }
+    }
+
+    let allowed: Vec<str> = match kind {
+        "run" => ["args", "purpose", "lead", "separator"],
+        "retry" => ["fragment", "purpose", "lead", "separator"],
+        "set_env" => ["variable", "describes", "example", "reference"],
+        "choose" => ["label", "values"],
+        "note" => ["fragment"],
+        other => fail RecoveryError { message: "unknown recovery kind: $other" },
+    }
+
+    let lead_non_empty = match lead {
+        .Some(l) => !l.is_empty(),
+        .None => false,
+    }
+    let sep_non_default = match separator {
+        .Some(s) => s != DEFAULT_SEPARATOR,
+        .None => false,
+    }
+
+    let checks: Vec<(str, bool)> = [
+        ("args", !args.is_empty()),
+        ("fragment", !fragment.is_empty()),
+        ("purpose", !purpose.is_empty()),
+        ("lead", lead_non_empty),
+        ("separator", sep_non_default),
+        ("variable", !variable.is_empty()),
+        ("describes", !describes.is_empty()),
+        ("example", !example.is_empty()),
+        ("reference", !reference.is_empty()),
+        ("label", !label.is_empty()),
+        ("values", !values.is_empty()),
+    ]
+    for pair in checks {
+        if pair.1 && !str_in(pair.0, allowed) {
+            fail RecoveryError { message: "$kind recovery cannot carry ${pair.0}" }
+        }
+    }
+
+    let sep_val = separator ?? DEFAULT_SEPARATOR
+    match kind {
+        "run" => {
+            if args.is_empty() {
+                fail RecoveryError { message: "a run recovery names at least one argument" }
+            }
+            .Run {
+                args: move args,
+                purpose: move purpose,
+                lead: lead ?? DEFAULT_RUN_LEAD,
+                separator: move sep_val,
+            }
+        },
+        "retry" => {
+            if fragment.is_empty() {
+                fail RecoveryError { message: "a retry recovery names what to add" }
+            }
+            .Retry {
+                fragment: move fragment,
+                purpose: move purpose,
+                lead: lead ?? DEFAULT_RETRY_LEAD,
+                separator: move sep_val,
+            }
+        },
+        "set_env" => {
+            if variable.is_empty() || describes.is_empty() {
+                fail RecoveryError {
+                    message: "a set_env recovery names a variable and what to set it to",
+                }
+            }
+            .SetEnv {
+                variable: move variable,
+                describes: move describes,
+                example: move example,
+                reference: move reference,
+            }
+        },
+        "choose" => {
+            if label.is_empty() || values.is_empty() {
+                fail RecoveryError {
+                    message: "a choose recovery names a label and at least one value",
+                }
+            }
+            .Choose { label: move label, values: move values }
+        },
+        _ => {
+            check_note(fragment)?
+            .Note { text: move fragment }
+        },
+    }
+}
+
+/// Which AXI exception class an `AxiError` belongs to.
+@derive(Copy, Eq)
+pub enum ErrorKind {
+    Axi
+    Usage
+    Config
+    ConnectionFailed
+    AuthFailed
+    Forbidden
+    NotFound
+    Api
+}
+
+pub fn ErrorKind.all() -> Vec<ErrorKind> {
+    [
+        .Axi,
+        .Usage,
+        .Config,
+        .ConnectionFailed,
+        .AuthFailed,
+        .Forbidden,
+        .NotFound,
+        .Api,
+    ]
+}
+
+pub fn ErrorKind.name(k: ErrorKind) -> str {
+    match k {
+        .Axi => "AxiError",
+        .Usage => "UsageError",
+        .Config => "ConfigError",
+        .ConnectionFailed => "ConnectionFailed",
+        .AuthFailed => "AuthFailed",
+        .Forbidden => "Forbidden",
+        .NotFound => "NotFound",
+        .Api => "ApiError",
+    }
+}
+
+pub fn ErrorKind.from_name(name: str) -> Option<ErrorKind> {
+    match name {
+        "AxiError" => .Some(.Axi),
+        "UsageError" => .Some(.Usage),
+        "ConfigError" => .Some(.Config),
+        "ConnectionFailed" => .Some(.ConnectionFailed),
+        "AuthFailed" => .Some(.AuthFailed),
+        "Forbidden" => .Some(.Forbidden),
+        "NotFound" => .Some(.NotFound),
+        "ApiError" => .Some(.Api),
+        _ => .None,
+    }
+}
+
+pub fn ErrorKind.exit_code(k: ErrorKind) -> i32 {
+    match k {
+        .Usage => EXIT_USAGE,
+        _ => EXIT_ERROR,
+    }
+}
+
+/// An actionable agent-facing error carrying structured recovery.
+@derive(Eq)
+pub struct AxiError {
+    pub kind: ErrorKind
+    pub message: str
+    pub code: Option<str> = .None
+    pub recovery: Vec<Recovery> = []
+}
+
+pub fn AxiError.new(kind: ErrorKind, message: str) -> AxiError {
+    AxiError { kind, message: message.clone() }
+}
+
+pub fn AxiError.general(message: str) -> AxiError {
+    AxiError.new(.Axi, message)
+}
+
+pub fn AxiError.usage(message: str) -> AxiError {
+    AxiError.new(.Usage, message).with_code(CODE_VALIDATION_ERROR)
+}
+
+pub fn AxiError.config(message: str) -> AxiError {
+    AxiError.new(.Config, message)
+}
+
+pub fn AxiError.connection_failed(message: str) -> AxiError {
+    AxiError.new(.ConnectionFailed, message)
+}
+
+pub fn AxiError.auth_failed(message: str) -> AxiError {
+    AxiError.new(.AuthFailed, message)
+}
+
+pub fn AxiError.forbidden(message: str) -> AxiError {
+    AxiError.new(.Forbidden, message)
+}
+
+pub fn AxiError.not_found(message: str) -> AxiError {
+    AxiError.new(.NotFound, message)
+}
+
+pub fn AxiError.api(message: str) -> AxiError {
+    AxiError.new(.Api, message)
+}
+
+pub fn AxiError.with_code(move e: AxiError, code: str) -> AxiError {
+    AxiError {
+        kind: e.kind,
+        message: move e.message,
+        code: .Some(code.clone()),
+        recovery: move e.recovery,
+    }
+}
+
+pub fn AxiError.with_recovery(move e: AxiError, move recovery: Vec<Recovery>) -> AxiError {
+    AxiError {
+        kind: e.kind,
+        message: move e.message,
+        code: move e.code,
+        recovery: move recovery,
+    }
+}
+
+pub fn AxiError.and_recover(move e: AxiError, move r: Recovery) -> AxiError {
+    let rec = move e.recovery
+    rec.push(move r)
+    AxiError {
+        kind: e.kind,
+        message: move e.message,
+        code: move e.code,
+        recovery: move rec,
+    }
+}
+
+pub fn AxiError.exit_code(e: AxiError) -> i32 {
+    e.kind.exit_code()
+}
+
+pub fn AxiError.fault_class(e: AxiError, table: Vec<FaultEntry>) -> str {
+    fault_class(e.code, table)
+}
+
+/// Wire form: `message`, `code` (`""` when absent), and `recovery`.
+pub fn AxiError.to_value(e: AxiError) -> axi_toolkit.toon.Value {
+    let code_str = match e.code {
+        .Some(c) => c.clone(),
+        .None => "",
+    }
+    let recs: Vec<axi_toolkit.toon.Value> = []
+    for r in e.recovery {
+        recs.push(r.to_value())
+    }
+    .Object {
+        entries: [
+            axi_toolkit.toon.Entry { key: "message", value: .Str { value: e.message.clone() } },
+            axi_toolkit.toon.Entry { key: "code", value: .Str { value: move code_str } },
+            axi_toolkit.toon.Entry { key: "recovery", value: .Array { items: move recs } },
+        ],
+    }
+}
+
+test "errors exit codes and fault class fail closed" {
+    assert AxiError.usage("x").exit_code() == 2
+    assert AxiError.not_found("x").exit_code() == 1
+    assert AxiError.general("x").exit_code() == 1
+    let table: Vec<FaultEntry> = [FaultEntry { code: "A", class: CLASS_AUTH }]
+    assert fault_class(.Some("A"), table) == "auth"
+    assert fault_class(.Some("B"), table) == CLASS_UNCLASSIFIED
+    assert fault_class(.None, table) == CLASS_UNCLASSIFIED
+}

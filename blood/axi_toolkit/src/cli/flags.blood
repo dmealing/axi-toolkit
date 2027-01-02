@@ -1,0 +1,280 @@
+/// Flag-parsing helpers matching the AXI CLI contract.
+namespace axi_toolkit.cli
+
+pub const MAX_SAFE_INTEGER: u64 = 9_007_199_254_740_991
+
+/// `String.prototype.trim` (JavaScript whitespace).
+pub fn js_trim(s: str) -> str {
+    let start: u64 = 0
+    while start < s.len() {
+        let d = std.text.decode_char(s, start)
+        if !axi_toolkit.toon.is_js_space(d.c) {
+            break
+        }
+        start += d.len
+    }
+    let end = start
+    let cur = start
+    while cur < s.len() {
+        let d = std.text.decode_char(s, cur)
+        cur += d.len
+        if !axi_toolkit.toon.is_js_space(d.c) {
+            end = cur
+        }
+    }
+    s[start..end].clone()
+}
+
+/// The value after `args[index]`, which must exist and must not begin with `--`.
+pub fn require_flag_value(args: Vec<str>, index: u64, flag: str) -> str fails { axi_toolkit.errors.AxiError } {
+    if index + 1u64 < args.len() {
+        let v = args[index + 1u64]
+        if !v.starts_with("--") {
+            return v.clone()
+        }
+    }
+    fail axi_toolkit.errors.AxiError.usage("$flag requires a value")
+        .and_recover(axi_toolkit.errors.Recovery.raw_note("Pass $flag=... if the value begins with --"))
+}
+
+priv fn vec_remove_range(mut args: Vec<str>, from: u64, count: u64) {
+    let kept: Vec<str> = []
+    for i in 0..args.len() {
+        if i < from || i >= from + count {
+            kept.push(args[i].clone())
+        }
+    }
+    args = move kept
+}
+
+/// `--flag value` or `--flag=value`: remove and return the first occurrence.
+pub fn take_flag(mut args: Vec<str>, flag: str) -> Option<str> fails { axi_toolkit.errors.AxiError } {
+    let equals = "$flag="
+    for i in 0..args.len() {
+        if args[i] == flag {
+            let value = require_flag_value(args, i, flag)?
+            vec_remove_range(mut args, i, 2u64)
+            return .Some(move value)
+        }
+        if args[i].starts_with(equals) {
+            let value = args[i][equals.len()..args[i].len()].clone()
+            vec_remove_range(mut args, i, 1u64)
+            return .Some(move value)
+        }
+    }
+    .None
+}
+
+/// A switch: remove and return whether its first occurrence was present.
+pub fn take_bool_flag(mut args: Vec<str>, flag: str) -> bool {
+    for i in 0..args.len() {
+        if args[i] == flag {
+            vec_remove_range(mut args, i, 1u64)
+            return true
+        }
+    }
+    false
+}
+
+/// Require a non-blank value (by JavaScript `trim`).
+pub fn require_non_empty_flag_value(
+    flag: str,
+    value: Option<str>,
+) -> Option<str> fails { axi_toolkit.errors.AxiError } {
+    match value {
+        .Some(v) => {
+            if js_trim(v).is_empty() {
+                fail axi_toolkit.errors.AxiError.usage("$flag requires a value")
+                    .and_recover(axi_toolkit.errors.Recovery.raw_note("Pass $flag=... with a non-empty value"))
+            }
+            .Some(v.clone())
+        },
+        .None => .None,
+    }
+}
+
+/// Require a non-blank single-line value.
+pub fn require_non_empty_single_line(
+    flag: str,
+    value: Option<str>,
+) -> Option<str> fails { axi_toolkit.errors.AxiError } {
+    match require_non_empty_flag_value(flag, value)? {
+        .Some(v) => {
+            if v.contains("\r") || v.contains("\n") {
+                fail axi_toolkit.errors.AxiError.usage("$flag must be a single line")
+                    .and_recover(axi_toolkit.errors.Recovery.raw_note("Pass $flag=... without line breaks"))
+            }
+            .Some(move v)
+        },
+        .None => .None,
+    }
+}
+
+/// Parse a non-negative integer of ASCII digits no larger than `MAX_SAFE_INTEGER`.
+pub fn parse_optional_uint(
+    flag: str,
+    raw: Option<str>,
+) -> Option<u64> fails { axi_toolkit.errors.AxiError } {
+    let text = match raw {
+        .Some(s) => s,
+        .None => return .None,
+    }
+    if text.is_empty() {
+        fail axi_toolkit.errors.AxiError.usage("$flag must be a non-negative integer")
+    }
+    for i in 0..text.len() {
+        if !std.text.is_ascii_digit(text.byte(i)) {
+            fail axi_toolkit.errors.AxiError.usage("$flag must be a non-negative integer")
+        }
+    }
+    let parsed: Option<u64> = try std.num.parse_u64(text)
+    match parsed {
+        .Some(n) => {
+            if n <= MAX_SAFE_INTEGER {
+                .Some(n)
+            } else {
+                fail axi_toolkit.errors.AxiError.usage("$flag must be a non-negative integer")
+            }
+        },
+        .None => fail axi_toolkit.errors.AxiError.usage("$flag must be a non-negative integer"),
+    }
+}
+
+/// Validate a value against a closed set of words.
+pub fn parse_choice(flag: str, raw: str, allowed: Vec<str>) -> str fails { axi_toolkit.errors.AxiError } {
+    for w in allowed {
+        if w == raw {
+            return raw.clone()
+        }
+    }
+    let joined = std.text.join(allowed, ", ")
+    fail axi_toolkit.errors.AxiError.usage("$flag must be one of $joined")
+}
+
+/// Parse a comma-separated list of column names, dropping blanks and repeats while keeping order.
+pub fn parse_columns(
+    flag: str,
+    raw: Option<str>,
+    available: Vec<str>,
+) -> Vec<str> fails { axi_toolkit.errors.AxiError } {
+    let _ = flag
+    let text = match raw {
+        .Some(s) => s,
+        .None => return [],
+    }
+    let requested: Vec<str> = []
+    let parts = text.split(",")
+    for part in parts {
+        let name = js_trim(part)
+        if !name.is_empty() {
+            let dup = for r in requested {
+                if r == name {
+                    break true
+                }
+            } else {
+                false
+            }
+            if !dup {
+                requested.push(move name)
+            }
+        }
+    }
+    let unknown: Vec<str> = []
+    for req in requested {
+        let known = for avail in available {
+            if avail == req {
+                break true
+            }
+        } else {
+            false
+        }
+        if !known {
+            unknown.push(req.clone())
+        }
+    }
+    if unknown.is_empty() {
+        return requested
+    }
+    let names: Vec<str> = []
+    for a in available {
+        names.push(a.clone())
+    }
+    names.sort()
+    let u_str = std.text.join(unknown, ", ")
+    let a_str = std.text.join(names, ", ")
+    fail axi_toolkit.errors.AxiError.usage("Unknown field(s): $u_str. Available: $a_str")
+}
+
+/// Refuse any leftover argument beginning with `-`.
+pub fn require_no_unknown_flags(args: Vec<str>) fails { axi_toolkit.errors.AxiError } {
+    for a in args {
+        if a.starts_with("-") {
+            fail axi_toolkit.errors.AxiError.usage("Unknown flag: $a")
+                .and_recover(axi_toolkit.errors.Recovery.raw_note("Run the command with --help to see supported flags"))
+        }
+    }
+}
+
+/// Validate positional count between `min` and `max` after refusing unknown flags.
+pub fn require_positionals(
+    args: Vec<str>,
+    min: u64,
+    max: u64,
+    usage: str,
+) -> Vec<str> fails { axi_toolkit.errors.AxiError } {
+    require_no_unknown_flags(args)?
+    let positionals: Vec<str> = []
+    for a in args {
+        if !a.starts_with("-") {
+            positionals.push(a.clone())
+        }
+    }
+    if positionals.len() >= min && positionals.len() <= max {
+        return positionals
+    }
+    let expected = if min == max {
+        if min == 0u64 {
+            "no positional arguments"
+        } else if min == 1u64 {
+            "1 positional argument"
+        } else {
+            "$min positional arguments"
+        }
+    } else {
+        "$min-$max positional arguments"
+    }
+    let got = positionals.len()
+    let slot = axi_toolkit.errors.TOOL_SLOT
+    fail axi_toolkit.errors.AxiError.usage("Expected $expected, got $got")
+        .and_recover(axi_toolkit.errors.Recovery.raw_note("usage: $slot $usage"))
+}
+
+/// Validate one flag's raw string against its declared `FlagSpec`.
+pub fn parse_value(spec: FlagSpec, raw: str) -> FlagValue fails { axi_toolkit.errors.AxiError } {
+    match spec.kind {
+        .Bool => .Bool { value: true },
+        .Text => {
+            let v = require_non_empty_single_line(spec.name, .Some(raw.clone()))? ?? ""
+            .Text { value: move v }
+        },
+        .Uint => {
+            let n = parse_optional_uint(spec.name, .Some(raw.clone()))? ?? 0u64
+            .Uint { value: n }
+        },
+        .Choice { words } => .Choice { value: parse_choice(spec.name, raw, words)? },
+        .Columns { available } => .Columns { values: parse_columns(spec.name, .Some(raw.clone()), available)? },
+    }
+}
+
+test "cli flags basic helpers" {
+    let a: Vec<str> = ["x", "--repo", "r", "--repo=s"]
+    assert take_flag(mut a, "--repo")? == .Some("r")
+    assert a.len() == 2
+    assert take_flag(mut a, "--repo")? == .Some("s")
+    assert take_flag(mut a, "--repo")? == .None
+    assert parse_optional_uint("--n", .Some("42"))? == .Some(42u64)
+    let cols = parse_columns("--fields", .Some("b, a,,b"), ["a", "b", "c"])?
+    assert cols.len() == 2
+    assert cols[0] == "b"
+    assert cols[1] == "a"
+}

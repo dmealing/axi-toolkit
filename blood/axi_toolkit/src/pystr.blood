@@ -1,0 +1,203 @@
+/// Helpers matching Python's `str` semantics where the AXI conformance contract relies on them.
+namespace axi_toolkit.pystr
+
+/// Python's `str.isspace()` for one scalar: Unicode whitespace plus U+001C..=U+001F.
+pub fn is_space(c: std.text.Char) -> bool {
+    let u: u32 = c
+    std.text.is_whitespace(c) || (u >= 0x1cu32 && u <= 0x1fu32)
+}
+
+/// Whether every character in `text` is Python whitespace.
+pub fn is_blank(text: str) -> bool {
+    let i: u64 = 0
+    while i < text.len() {
+        let d = std.text.decode_char(text, i)
+        if !is_space(d.c) {
+            return false
+        }
+        i += d.len
+    }
+    true
+}
+
+/// `text.strip()` using Python's whitespace definition.
+pub fn strip(text: str) -> str {
+    let start: u64 = 0
+    while start < text.len() {
+        let d = std.text.decode_char(text, start)
+        if !is_space(d.c) {
+            break
+        }
+        start += d.len
+    }
+    let end: u64 = start
+    let cur: u64 = start
+    while cur < text.len() {
+        let d = std.text.decode_char(text, cur)
+        cur += d.len
+        if !is_space(d.c) {
+            end = cur
+        }
+    }
+    text[start..end].clone()
+}
+
+/// `text.split()` on runs of Python whitespace.
+pub fn split(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < text.len() {
+        let d = std.text.decode_char(text, i)
+        if is_space(d.c) {
+            i += d.len
+        } else {
+            let start = i
+            while i < text.len() {
+                let d2 = std.text.decode_char(text, i)
+                if is_space(d2.c) {
+                    break
+                }
+                i += d2.len
+            }
+            out.push(text[start..i].clone())
+        }
+    }
+    out
+}
+
+/// `text[:1].upper() + text[1:]`.
+pub fn capitalise(text: str) -> str {
+    if text.is_empty() {
+        return ""
+    }
+    let d = std.text.decode_char(text, 0)
+    let out = ""
+    std.text.push_char(mut out, std.text.upper_char(d.c))
+    out.push(text[d.len..text.len()])
+    out
+}
+
+priv fn is_control(u: u32) -> bool {
+    u < 0x20u32 || (u >= 0x7fu32 && u <= 0x9fu32)
+}
+
+priv fn not_printable(c: std.text.Char) -> bool {
+    let u: u32 = c
+    if u == 0x20u32 {
+        return false
+    }
+    if is_control(u) || std.text.is_whitespace(c) {
+        return true
+    }
+    if u == 0xadu32
+        || (u >= 0x600u32 && u <= 0x605u32)
+        || u == 0x61cu32
+        || u == 0x6ddu32
+        || u == 0x70fu32
+        || (u >= 0x200bu32 && u <= 0x200fu32)
+        || (u >= 0x202au32 && u <= 0x202eu32)
+        || (u >= 0x2060u32 && u <= 0x2064u32)
+        || (u >= 0x2066u32 && u <= 0x206fu32)
+        || u == 0xfeffu32
+        || (u >= 0xfff9u32 && u <= 0xfffbu32)
+        || (u >= 0xe000u32 && u <= 0xf8ffu32)
+        || (u >= 0xf0000u32 && u <= 0x10ffffu32)
+    {
+        return true
+    }
+    (u & 0xfffeu32) == 0xfffeu32
+}
+
+priv fn hex_digit(n: u32) -> str {
+    match n {
+        0u32 => "0",
+        1u32 => "1",
+        2u32 => "2",
+        3u32 => "3",
+        4u32 => "4",
+        5u32 => "5",
+        6u32 => "6",
+        7u32 => "7",
+        8u32 => "8",
+        9u32 => "9",
+        10u32 => "a",
+        11u32 => "b",
+        12u32 => "c",
+        13u32 => "d",
+        14u32 => "e",
+        _ => "f",
+    }
+}
+
+priv fn push_hex(mut out: str, value: u32, digits: u64) {
+    let shift: u64 = digits * 4
+    while shift > 0 {
+        shift -= 4
+        let nib = (value >> shift.to_u32()) & 0xfu32
+        out.push(hex_digit(nib))
+    }
+}
+
+/// Python's `repr(text)`.
+pub fn repr(text: str) -> str {
+    let use_double = text.contains("'") && !text.contains("\"")
+    let quote_u32: u32 = if use_double { 0x22u32 } else { 0x27u32 }
+    let quote_str = if use_double { "\"" } else { "'" }
+    let out = quote_str.clone()
+    let i: u64 = 0
+    while i < text.len() {
+        let d = std.text.decode_char(text, i)
+        let u: u32 = d.c
+        if u == quote_u32 || u == 0x5cu32 {
+            out.push("\\")
+            std.text.push_char(mut out, d.c)
+        } else if u == 0x0au32 {
+            out.push("\\n")
+        } else if u == 0x0du32 {
+            out.push("\\r")
+        } else if u == 0x09u32 {
+            out.push("\\t")
+        } else if not_printable(d.c) {
+            if u < 0x100u32 {
+                out.push("\\x")
+                push_hex(mut out, u, 2)
+            } else if u < 0x10000u32 {
+                out.push("\\u")
+                push_hex(mut out, u, 4)
+            } else {
+                out.push("\\U")
+                push_hex(mut out, u, 8)
+            }
+        } else {
+            std.text.push_char(mut out, d.c)
+        }
+        i += d.len
+    }
+    out.push(quote_str)
+    out
+}
+
+test "pystr whitespace includes information separators" {
+    let sep = std.text.decode_char("\u{1c}", 0).c
+    assert is_space(sep)
+    let parts = split(" a\u{1f}b  c ")
+    assert parts.len() == 3
+    assert parts[0] == "a"
+    assert parts[1] == "b"
+    assert parts[2] == "c"
+    assert is_blank(" \n\u{85}")
+    assert strip("  hi \t\u{1c}") == "hi"
+}
+
+test "pystr repr follows python" {
+    assert repr("https://") == "'https://'"
+    assert repr("it's") == "\"it's\""
+    assert repr("a'b\"c") == "'a\\'b\"c'"
+    assert repr("a\nb\u{1}") == "'a\\nb\\x01'"
+}
+
+test "pystr capitalise leaves rest alone" {
+    assert capitalise("HA_URL x") == "HA_URL x"
+    assert capitalise("to see") == "To see"
+    assert capitalise("") == ""
+}

@@ -1,0 +1,389 @@
+/// Subprocess helper with timeout, output capping, stdout/stderr redaction, and argv secret refusal.
+namespace axi_toolkit.proc
+
+/// Default timeout in nanoseconds (30 seconds).
+pub const DEFAULT_TIMEOUT_NS: u64 = 30_000_000_000
+/// Default cap per captured stream in bytes (8 MiB).
+pub const DEFAULT_MAX_OUTPUT: u64 = 8 * 1024 * 1024
+priv const POST_EXIT_DRAIN_NS: u64 = 1_000_000_000
+
+pub const CODE_SECRET_ON_ARGV: str = "SECRET_ON_ARGV"
+pub const CODE_SPAWN_FAILED: str = "SPAWN_FAILED"
+pub const CODE_TIMED_OUT: str = "TIMED_OUT"
+
+/// A completed child process with redacted output.
+@derive(Eq)
+pub struct Output {
+    pub status: Option<i32>
+    pub stdout: str
+    pub stderr: str
+    pub truncated: bool
+}
+
+pub fn Output.success(o: Output) -> bool {
+    o.status == .Some(0i32)
+}
+
+/// Why a child produced no `Output`.
+@derive(Eq)
+pub enum ProcError {
+    SecretOnArgv { index: u64 }
+    Spawn { program: str, reason: str }
+    TimedOut { timeout_ns: u64, stdout: str, stderr: str }
+}
+
+pub fn ProcError.to_axi_error(
+    e: ProcError,
+) -> axi_toolkit.errors.AxiError needs { axi_toolkit.redact.Boundary } {
+    match e {
+        .SecretOnArgv { index } => axi_toolkit.errors.AxiError.general(
+            "word $index of the command line holds a registered secret; pass it through the environment or stdin",
+        ).with_code(CODE_SECRET_ON_ARGV),
+        .Spawn { program, reason } => {
+            let msg = axi_toolkit.redact.redact("could not start $program: $reason")
+            axi_toolkit.errors.AxiError.general(msg).with_code(CODE_SPAWN_FAILED)
+        },
+        .TimedOut { timeout_ns, .. } => {
+            let secs = timeout_ns.to_f64() / 1_000_000_000.0
+            let s = ""
+            std.text.push_f64_shortest(mut s, secs)
+            axi_toolkit.errors.AxiError.general(
+                "the command ran past its ${s}s timeout and was killed",
+            ).with_code(CODE_TIMED_OUT)
+        },
+    }
+}
+
+pub struct EnvEntry {
+    pub name: str
+    pub value: str
+}
+
+/// Builder for a guarded subprocess invocation.
+pub struct Command {
+    pub program: str
+    pub args: Vec<str> = []
+    pub env: Vec<EnvEntry> = []
+    pub env_clear: bool = false
+    pub stdin_bytes: Option<Vec<u8>> = .None
+    pub timeout_ns: u64 = DEFAULT_TIMEOUT_NS
+    pub max_output: u64 = DEFAULT_MAX_OUTPUT
+    pub cwd: str = ""
+}
+
+pub fn Command.new(program: str) -> Command {
+    Command { program: program.clone() }
+}
+
+pub fn Command.arg(move c: Command, a: str) -> Command {
+    c.args.push(a.clone())
+    c
+}
+
+pub fn Command.env_var(move c: Command, name: str, value: str) -> Command {
+    c.env.push(EnvEntry { name: name.clone(), value: value.clone() })
+    c
+}
+
+/// Set an environment variable carrying a secret, registering it with `Boundary` (min length 4).
+pub fn Command.secret_env(
+    move c: Command,
+    name: str,
+    value: str,
+) -> Command needs { axi_toolkit.redact.Boundary } {
+    axi_toolkit.redact.register_secret_min(value, 4u64)
+    c.env_var(name, value)
+}
+
+pub fn Command.with_env_clear(move c: Command) -> Command {
+    Command { env_clear: true, ..move c }
+}
+
+pub fn Command.with_stdin_str(move c: Command, text: str) -> Command {
+    let bytes = std.bytes.of_str(text)
+    Command { stdin_bytes: .Some(move bytes), ..move c }
+}
+
+pub fn Command.with_timeout_ms(move c: Command, ms: u64) -> Command {
+    Command { timeout_ns: ms * 1_000_000u64, ..move c }
+}
+
+pub fn Command.with_max_output(move c: Command, bytes: u64) -> Command {
+    Command { max_output: bytes, ..move c }
+}
+
+pub fn Command.with_cwd(move c: Command, dir: str) -> Command {
+    Command { cwd: dir.clone(), ..move c }
+}
+
+priv fn build_child_env(
+    clear: bool,
+    overrides: Vec<EnvEntry>,
+) -> Option<Vec<str>> needs { std.sys.Env } {
+    if !clear && overrides.is_empty() {
+        return .None
+    }
+    let merged = Map.new<str, str>()
+    if !clear {
+        for pair in std.sys.Env.vars() {
+            merged.insert(pair.0.clone(), pair.1.clone())
+        }
+    }
+    for e in overrides {
+        merged.insert(e.name.clone(), e.value.clone())
+    }
+    let env_list: Vec<str> = []
+    merged.for_each { k, v =>
+        env_list.push("$k=$v")
+    }
+    .Some(move env_list)
+}
+
+priv fn append_capped(mut dst: Vec<u8>, chunk: [u8], cap: u64, mut truncated: bool) {
+    let cur = dst.len()
+    if cur >= cap {
+        if chunk.len > 0u64 {
+            truncated = true
+        }
+        return
+    }
+    let room = cap - cur
+    let take = if chunk.len > room {
+        truncated = true
+        room
+    } else {
+        chunk.len
+    }
+    for i in 0..take {
+        dst.push(chunk[i])
+    }
+}
+
+priv fn exit_code_of(e: std.sys.Exit) -> Option<i32> {
+    match e {
+        .Code { code } => .Some(code.to_i32()),
+        .Signal { .. } => .None,
+        .Unknown => .None,
+    }
+}
+
+/// Start the child, enforce argv safety, drain stdout/stderr with output cap and timeout,
+/// and redact captured streams.
+pub fn Command.run(
+    c: Command,
+) -> Output needs { std.sys.Process, std.sys.Env, std.sys.Clock, axi_toolkit.redact.Boundary } fails { ProcError } {
+    if axi_toolkit.redact.contains_secret(c.program) {
+        fail .SecretOnArgv { index: 0u64 }
+    }
+    for i in 0..c.args.len() {
+        if axi_toolkit.redact.contains_secret(c.args[i]) {
+            fail .SecretOnArgv { index: i + 1u64 }
+        }
+    }
+
+    let sys_cmd = std.sys.command(c.program)
+    for a in c.args {
+        std.sys.arg(mut sys_cmd, a)
+    }
+    if !c.cwd.is_empty() {
+        std.sys.in_dir(mut sys_cmd, c.cwd)
+    }
+    sys_cmd.env = build_child_env(c.env_clear, c.env)
+
+    let opts = std.sys.SpawnOptions {
+        stdin: if c.stdin_bytes.is_some() { .Pipe } else { .Null },
+        stdout: .Capture,
+        stderr: .Capture,
+        own_group: false,
+        reset_sigpipe: true,
+    }
+
+    let child = try {
+        std.sys.spawn_io(sys_cmd, opts)?
+    } catch {
+        io_err => {
+            let reason = axi_toolkit.redact.redact(std.text.show(io_err))
+            fail .Spawn { program: c.program.clone(), reason: move reason }
+        },
+    }
+
+    let out_buf: Vec<u8> = []
+    let err_buf: Vec<u8> = []
+    let truncated = false
+    let out_eof = false
+    let err_eof = false
+    let chunk = std.bytes.Bytes.with_capacity(8192)
+    let started = std.sys.Clock.now()
+    let exit_opt: Option<std.sys.Exit> = .None
+    let timed_out = false
+    let deadline_ns = c.timeout_ns
+    let stdin_pending = c.stdin_bytes.is_some()
+    let stdin_sent: u64 = 0
+
+    while !out_eof || !err_eof || exit_opt.is_none() {
+        let elapsed = std.sys.Clock.now() - started
+        if elapsed >= deadline_ns {
+            timed_out = exit_opt.is_none()
+            break
+        }
+        let remaining = deadline_ns - elapsed
+        let poll_ns = if remaining < 10_000_000u64 { remaining } else { 10_000_000u64 }
+
+        if stdin_pending {
+            if c.stdin_bytes is .Some(data) {
+                let wrote = try child.write_some(data[stdin_sent..data.len()])
+                match wrote {
+                    .Ok(n) => {
+                        stdin_sent += n
+                    },
+                    .Err(e) => {
+                        if !(e.kind is .WouldBlock) {
+                            stdin_sent = data.len()
+                        }
+                    },
+                }
+                if stdin_sent >= data.len() {
+                    child.close_stdin()
+                    stdin_pending = false
+                }
+            }
+        }
+        if !out_eof {
+            chunk.clear()
+            let r = try child.read_stdout_within(mut chunk, poll_ns)
+            match r {
+                .Ok(n) => {
+                    if n == 0u64 {
+                        out_eof = true
+                    } else {
+                        append_capped(mut out_buf, chunk.view_of(), c.max_output, mut truncated)
+                    }
+                },
+                .Err(e) => {
+                    if !(e.kind is .WouldBlock) && !(e.kind is .TimedOut) {
+                        out_eof = true
+                    }
+                },
+            }
+        }
+        if !err_eof {
+            chunk.clear()
+            let r = try child.read_stderr_within(mut chunk, 1_000_000u64)
+            match r {
+                .Ok(n) => {
+                    if n == 0u64 {
+                        err_eof = true
+                    } else {
+                        append_capped(mut err_buf, chunk.view_of(), c.max_output, mut truncated)
+                    }
+                },
+                .Err(e) => {
+                    if !(e.kind is .WouldBlock) && !(e.kind is .TimedOut) {
+                        err_eof = true
+                    }
+                },
+            }
+        }
+        if exit_opt.is_none() {
+            let w = try child.try_wait()
+            if w is .Ok(.Some(st)) {
+                exit_opt = .Some(st)
+                deadline_ns = std.sys.Clock.now() - started + POST_EXIT_DRAIN_NS
+            } else if out_eof && err_eof {
+                std.sys.Clock.sleep(std.time.millis(1))
+            }
+        }
+    }
+
+    if timed_out {
+        child.abort()
+        let out_s = axi_toolkit.redact.redact(std.sys.decode_utf8_lossy(out_buf))
+        let err_s = axi_toolkit.redact.redact(std.sys.decode_utf8_lossy(err_buf))
+        fail .TimedOut {
+            timeout_ns: c.timeout_ns,
+            stdout: move out_s,
+            stderr: move err_s,
+        }
+    }
+
+    let final_exit = match exit_opt {
+        .Some(st) => {
+            let reaped = try child.wait()
+            match reaped {
+                .Ok(actual) => actual,
+                .Err(_) => st,
+            }
+        },
+        .None => (try child.wait()).ok() ?? .Unknown,
+    }
+    let out_s = axi_toolkit.redact.redact(std.sys.decode_utf8_lossy(out_buf))
+    let err_s = axi_toolkit.redact.redact(std.sys.decode_utf8_lossy(err_buf))
+    Output {
+        status: exit_code_of(final_exit),
+        stdout: move out_s,
+        stderr: move err_s,
+        truncated,
+    }
+}
+
+test "proc captures stdout stderr status stdin timeout and redaction" {
+    provide { std.sys.Host, axi_toolkit.redact.Boundary.Live } {
+        let out = Command.new("sh").arg("-c").arg("echo out; echo err >&2; exit 3").run()?
+        assert out.stdout == "out\n"
+        assert out.stderr == "err\n"
+        assert out.status == .Some(3i32)
+        assert !out.success()
+
+        let cat_out = Command.new("cat").with_stdin_str("from stdin").run()?
+        assert cat_out.stdout == "from stdin"
+
+        let sec = "proc-test-secret-0123456789"
+        let sec_out = Command.new("sh")
+            .arg("-c")
+            .arg("echo \"$$PROC_TEST_VAR\"")
+            .secret_env("PROC_TEST_VAR", sec)
+            .run()?
+        assert sec_out.stdout == "<redacted>\n"
+
+        let refused = try Command.new("echo").arg(sec).run()
+        assert refused is .Err(.SecretOnArgv { index: 1u64 })
+
+        let capped = Command.new("sh")
+            .arg("-c")
+            .arg("head -c 20000 /dev/zero | tr '\\0' x")
+            .with_max_output(1000)
+            .run()?
+        assert capped.stdout.len() == 1000u64
+        assert capped.truncated
+
+        let timed = try Command.new("sh")
+            .arg("-c")
+            .arg("echo early; exec sleep 30")
+            .with_timeout_ms(200)
+            .run()
+        assert timed is .Err(.TimedOut { .. })
+
+        let big = ""
+        for _ in 0..20000u64 {
+            big.push("0123456789abcdef")
+        }
+        let echoed = Command.new("cat").with_stdin_str(big).run()?
+        assert echoed.stdout == big
+
+        let unread = try Command.new("sh")
+            .arg("-c")
+            .arg("exec sleep 5")
+            .with_stdin_str(big)
+            .with_timeout_ms(200)
+            .run()
+        assert unread is .Err(.TimedOut { .. })
+
+        let held = Command.new("sh")
+            .arg("-c")
+            .arg("echo done; sleep 5 &")
+            .with_timeout_ms(3000)
+            .run()?
+        assert held.stdout == "done\n"
+        assert held.success()
+    }
+}

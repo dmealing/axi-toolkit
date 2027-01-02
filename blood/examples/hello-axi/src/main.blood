@@ -1,0 +1,116 @@
+/// Example AXI tool in Blood, matching `rust/examples/hello_axi.rs`.
+///
+/// Commands:
+///   hello-axi greet [NAME] [--shout]
+///   hello-axi fail
+namespace hello_axi
+
+priv fn app_spec() -> axi_toolkit.cli.AppSpec {
+    axi_toolkit.cli.AppSpec {
+        bin: "hello-axi",
+        version: "0.1.0",
+        summary: "Greet people, the agent-friendly way.",
+        commands: [
+            axi_toolkit.cli.CommandSpec {
+                name: "greet",
+                usage: "greet [NAME] [--shout]",
+                summary: "Greet NAME (default: world)",
+                flags: [axi_toolkit.cli.FlagSpec.bool_flag("--shout")],
+                min_positionals: 0,
+                max_positionals: 1,
+            },
+            axi_toolkit.cli.CommandSpec.new("fail", "fail"),
+        ],
+    }
+}
+
+priv fn to_upper_unicode(s: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < s.len() {
+        let d = std.text.decode_char(s, i)
+        std.text.push_char(mut out, std.text.upper_char(d.c))
+        i += d.len
+    }
+    out
+}
+
+priv layer HelloHandlers: axi_toolkit.cli.Handlers {
+    fn home() -> Option<Result<str, axi_toolkit.errors.AxiError>> {
+        .None
+    }
+
+    fn resolve_context(globals: axi_toolkit.cli.Parsed) fails { axi_toolkit.errors.AxiError } {
+        let _ = globals
+    }
+
+    fn command(
+        command: axi_toolkit.cli.CommandSpec,
+        args: axi_toolkit.cli.Parsed,
+    ) -> str fails { axi_toolkit.errors.AxiError } {
+        let views = axi_toolkit.render.view.Views.default()
+        match command.name {
+            "greet" => {
+                let name = args.positional(0) ?? "world"
+                let text = "hello, $name"
+                let final_text = if args.bool_val("--shout") {
+                    to_upper_unicode(text)
+                } else {
+                    move text
+                }
+                let detail = views.detail(
+                    "greeting",
+                    .Object {
+                        entries: [
+                            axi_toolkit.toon.Entry {
+                                key: "text",
+                                value: .Str { value: move final_text },
+                            },
+                        ],
+                    },
+                )
+                let help = views.help(["Run `hello-axi greet --shout` to raise your voice"])
+                axi_toolkit.render.view.output([move detail, move help])
+            },
+            "fail" => fail axi_toolkit.errors.AxiError.general("this command always fails")
+                .and_recover(
+                    axi_toolkit.errors.Recovery.run(["greet"])
+                        .with_purpose("to see a command that works"),
+                ),
+            other => fail axi_toolkit.errors.AxiError.usage("Unknown command: $other"),
+        }
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
+    provide { axi_toolkit.redact.Boundary.Live, HelloHandlers } {
+        axi_toolkit.cli.execute(
+            app_spec(),
+            std.os.args(),
+            axi_toolkit.render.view.Views.default(),
+        )
+    }
+}
+
+test "hello-axi greet and fail" {
+    provide { std.sys.Stdio.Capture, axi_toolkit.redact.Boundary.Live, HelloHandlers } {
+        let c1 = axi_toolkit.cli.execute(
+            app_spec(),
+            ["greet", "Ada", "--shout"],
+            axi_toolkit.render.view.Views.default(),
+        )
+        assert c1 == 0u8
+        let out1 = std.sys.Stdio.Capture.stdout_text()?
+        assert out1 == "greeting:\n  text: \"HELLO, ADA\"\nhelp[1]:\n  - Run `hello-axi greet --shout` to raise your voice\n"
+    }
+    provide { std.sys.Stdio.Capture, axi_toolkit.redact.Boundary.Live, HelloHandlers } {
+        let c2 = axi_toolkit.cli.execute(
+            app_spec(),
+            ["fail"],
+            axi_toolkit.render.view.Views.default(),
+        )
+        assert c2 == 1u8
+        let out2 = std.sys.Stdio.Capture.stdout_text()?
+        assert out2 == "error: this command always fails\nhelp[1]: Run `hello-axi greet` to see a command that works\n"
+    }
+}

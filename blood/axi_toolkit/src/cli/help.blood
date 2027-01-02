@@ -1,0 +1,115 @@
+/// Compact help pages generated from an `AppSpec` and `CommandSpec`.
+namespace axi_toolkit.cli
+
+priv fn flag_text(flag: FlagSpec) -> str {
+    match flag.kind {
+        .Bool => flag.name.clone(),
+        .Choice { words } => {
+            if flag.placeholder.is_empty() {
+                let joined = std.text.join(words, "|")
+                "${flag.name} <$joined>"
+            } else {
+                "${flag.name} ${flag.placeholder}"
+            }
+        },
+        _ => {
+            if flag.placeholder.is_empty() {
+                "${flag.name} <value>"
+            } else {
+                "${flag.name} ${flag.placeholder}"
+            }
+        },
+    }
+}
+
+/// Top-level help page (no trailing newline).
+pub fn top_help(spec: AppSpec) -> str {
+    if spec.help is .Some(text) {
+        return text.clone()
+    }
+    let lines: Vec<str> = ["usage: ${spec.bin} <command> [args] [flags]"]
+    if !spec.summary.is_empty() {
+        lines.push(spec.summary.clone())
+    }
+    let commands: Vec<str> = []
+    for c in spec.commands {
+        if c.aliases.is_empty() {
+            commands.push(c.name.clone())
+        } else if c.aliases.len() == 1u64 {
+            commands.push("${c.name} (alias ${c.aliases[0]})")
+        } else {
+            let joined = std.text.join(c.aliases, ", ")
+            commands.push("${c.name} (aliases $joined)")
+        }
+    }
+    lines.push("commands[${commands.len()}]:")
+    let cmd_line = std.text.join(commands, ", ")
+    lines.push("  $cmd_line")
+
+    let flags: Vec<str> = []
+    for f in spec.globals {
+        let ft = flag_text(f)
+        flags.push("$ft (after command)")
+    }
+    flags.push("--help")
+    flags.push("-v/-V/--version")
+    lines.push("flags[${flags.len()}]:")
+    let flag_line = std.text.join(flags, ", ")
+    lines.push("  $flag_line")
+    if !spec.epilog.is_empty() {
+        lines.push(spec.epilog.clone())
+    }
+    std.text.join(lines, "\n")
+}
+
+/// One command's help page (no trailing newline).
+pub fn command_help(spec: AppSpec, command: CommandSpec) -> str {
+    if command.help is .Some(text) {
+        return text.clone()
+    }
+    let lines: Vec<str> = ["usage: ${spec.bin} ${command.usage}"]
+    if !command.aliases.is_empty() {
+        let joined = std.text.join(command.aliases, ", ")
+        lines.push("aliases: $joined")
+    }
+    if !command.summary.is_empty() {
+        lines.push(command.summary.clone())
+    }
+    if !command.flags.is_empty() {
+        lines.push("flags:")
+        let fs: Vec<str> = []
+        for f in command.flags {
+            fs.push(flag_text(f))
+        }
+        let joined = std.text.join(fs, ", ")
+        lines.push("  $joined")
+    }
+    if !command.examples.is_empty() {
+        lines.push("examples:")
+        for ex in command.examples {
+            lines.push("  ${spec.bin} $ex")
+        }
+    }
+    std.text.join(lines, "\n")
+}
+
+test "cli help renders top and command pages" {
+    let show = CommandSpec {
+        name: "show",
+        aliases: ["view"],
+        usage: "show <id> [--full]",
+        flags: [FlagSpec.bool_flag("--full")],
+        min_positionals: 1,
+        max_positionals: 1,
+        examples: ["show a-1", "show a-1 --full"],
+    }
+    let app = AppSpec {
+        bin: "tool",
+        version: "1.0.0",
+        summary: "Read things.",
+        commands: [show],
+        globals: [FlagSpec.text_flag("--file", "<path>")],
+    }
+    assert top_help(app) == "usage: tool <command> [args] [flags]\nRead things.\ncommands[1]:\n  show (alias view)\nflags[3]:\n  --file <path> (after command), --help, -v/-V/--version"
+    assert command_help(app, app.commands[0]) == "usage: tool show <id> [--full]\naliases: view\nflags:\n  --full\nexamples:\n  tool show a-1\n  tool show a-1 --full"
+}

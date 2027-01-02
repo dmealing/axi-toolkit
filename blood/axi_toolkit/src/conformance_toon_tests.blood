@@ -1,0 +1,91 @@
+/// Shared TOON spec v4.4 conformance tests reading the Python package's fixtures in place
+/// via `../conformance/toon-spec.json`. Zero copies, zero overrides, all 160/160 cases.
+namespace axi_toolkit.conformance
+
+priv const EXPECTED_V44_CASES: u64 = 160
+
+priv fn toon_options(case_val: std.json.Value) -> axi_toolkit.toon.Options {
+    let opts = axi_toolkit.toon.Options.default()
+    let raw = match (try case_val.get("options")).ok() {
+        .Some(o) => o,
+        .None => return opts,
+    }
+    if raw is .Object { keys, values } {
+        for i in 0..keys.len() {
+            match keys[i] {
+                "delimiter" => {
+                    let sym = values[i].as_str() ?? ""
+                    match axi_toolkit.toon.Delimiter.from_symbol(sym) {
+                        .Some(d) => opts.delimiter = d,
+                        .None => assert false,
+                    }
+                },
+                "indentSize" => {
+                    match values[i].as_u64() {
+                        .Some(n) => opts.indent = n,
+                        .None => assert false,
+                    }
+                },
+                _ => {
+                    // Any unrecognised fixture option must fail rather than run with defaults.
+                    assert false
+                },
+            }
+        }
+    }
+    opts
+}
+
+test "conformance toon-spec.json pointer and checksums" {
+    provide { std.sys.Host } {
+        let dir = conformance_dir()
+        let spec = load_pack("toon-spec.json")?
+        let ptr_keys: Vec<str> = ["fixtures", "checksums", "license", "provenance"]
+        for k in ptr_keys {
+            let rel = j_str(spec, k)?
+            let full = std.path.join(dir, rel)
+            assert std.sys.Fs.exists(full)?
+        }
+        let fixtures_dir = std.path.join(dir, j_str(spec, "fixtures")?)
+        let checksums_path = std.path.join(dir, j_str(spec, "checksums")?)
+        let bad = verify_checksums(checksums_path, fixtures_dir)?
+        assert bad.is_empty()
+    }
+}
+
+test "conformance toon spec v4.4 all 160 fixtures pass without overrides" {
+    provide { std.sys.Host } {
+        let dir = conformance_dir()
+        let spec = load_pack("toon-spec.json")?
+        let fixtures_dir = std.path.join(dir, j_str(spec, "fixtures")?)
+
+        let entries = std.sys.Fs.list(fixtures_dir)?
+        let files: Vec<str> = []
+        for e in entries {
+            if e.name.ends_with(".json") {
+                files.push(e.name.clone())
+            }
+        }
+        files.sort()
+        assert files.len() == 9u64
+
+        let total: u64 = 0
+        for name in files {
+            let doc = read_json_file(std.path.join(fixtures_dir, name))?
+            assert j_str(doc, "category")? == "encode"
+            if j_get(doc, "tests")? is .List { items: cases } {
+                for i in 0..cases.len() {
+                    let c = cases[i]
+                    assert (try c.get("shouldError")).is_err()
+                    let input = axi_toolkit.toon.Value.from_json(j_get(c, "input")?)
+                    let expected = j_str(c, "expected")?
+                    let opts = toon_options(c)
+                    let got = axi_toolkit.toon.encode_with(input, opts)
+                    assert got == expected
+                    total += 1u64
+                }
+            }
+        }
+        assert total == EXPECTED_V44_CASES
+    }
+}
