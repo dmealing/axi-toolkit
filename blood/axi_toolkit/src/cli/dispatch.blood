@@ -1,0 +1,234 @@
+/// Dispatcher: argv in, `Outcome` out, with tool handlers behind a Blood `service`.
+namespace axi_toolkit.cli
+
+/// Result of dispatching one invocation.
+@derive(Eq)
+pub enum Outcome {
+    /// A command document, printed with a trailing newline.
+    Output { text: str }
+    /// Text printed verbatim (help, version).
+    Verbatim { text: str }
+    /// A failure rendered as an error block on stdout with its exit status.
+    Failure { error: axi_toolkit.errors.AxiError }
+}
+
+/// Render an `Outcome` to `(stdout_text, exit_code)`.
+pub fn Outcome.render(
+    o: Outcome,
+    spec: AppSpec,
+    views: axi_toolkit.render.view.Views,
+) -> (str, i32) {
+    match o {
+        .Output { text } => ("$text\n", axi_toolkit.errors.EXIT_OK),
+        .Verbatim { text } => (text.clone(), axi_toolkit.errors.EXIT_OK),
+        .Failure { error } => {
+            let rendered = views.error(error, spec.bin)
+            ("$rendered\n", error.exit_code())
+        },
+    }
+}
+
+/// Hand-written half of a tool, provided as a Blood `layer` so handlers can carry arbitrary `needs`.
+pub service Handlers {
+    fn home() -> Option<Result<str, axi_toolkit.errors.AxiError>>
+    fn resolve_context(globals: Parsed) fails { axi_toolkit.errors.AxiError }
+    fn command(command: CommandSpec, args: Parsed) -> str fails { axi_toolkit.errors.AxiError }
+}
+
+priv fn check_refusal(spec: AppSpec, word: str) -> Option<axi_toolkit.errors.AxiError> {
+    if spec.refusal is .Some(r) {
+        for c in r.commands {
+            if c == word {
+                let msg = r.message.replace("{command}", word)
+                return .Some(
+                    axi_toolkit.errors.AxiError.new(.Axi, msg)
+                        .with_code(axi_toolkit.errors.CODE_UNSUPPORTED)
+                        .and_recover(axi_toolkit.errors.Recovery.raw_note(r.suggestion)),
+                )
+            }
+        }
+    }
+    .None
+}
+
+priv fn set_flag(mut parsed: Parsed, name: str, move value: FlagValue) {
+    let kept: Vec<FlagEntry> = []
+    for f in move std.mem.take(mut parsed.flags) {
+        if f.name != name {
+            kept.push(move f)
+        }
+    }
+    kept.push(FlagEntry { name: name.clone(), value: move value })
+    parsed.flags = move kept
+}
+
+/// Extract global flags from `args`, returning `(parsed_globals, remaining_args)`.
+pub fn parse_globals(
+    globals: Vec<FlagSpec>,
+    args: Vec<str>,
+) -> (Parsed, Vec<str>) fails { axi_toolkit.errors.AxiError } {
+    let parsed = Parsed.new()
+    let stripped: Vec<str> = []
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i]
+        let matched = for flag in globals {
+            let is_bool = flag.kind is .Bool
+            if is_bool {
+                if arg == flag.name {
+                    set_flag(mut parsed, flag.name, .Bool { value: true })
+                    i += 1
+                    break true
+                }
+            } else if arg == flag.name {
+                let raw = require_flag_value(args, i, flag.name)?
+                let val = parse_value(flag, raw)?
+                set_flag(mut parsed, flag.name, move val)
+                i += 2
+                break true
+            } else if arg.starts_with("${flag.name}=") {
+                let eq_len = flag.name.len() + 1u64
+                let raw = arg[eq_len..arg.len()].clone()
+                let val = parse_value(flag, raw)?
+                set_flag(mut parsed, flag.name, move val)
+                i += 1
+                break true
+            }
+        } else {
+            false
+        }
+        if !matched {
+            stripped.push(arg.clone())
+            i += 1
+        }
+    }
+    (move parsed, move stripped)
+}
+
+/// Parse one command's own flags (in spec order) and positionals.
+pub fn parse_command(command: CommandSpec, raw: Vec<str>) -> Parsed fails { axi_toolkit.errors.AxiError } {
+    let args: Vec<str> = []
+    for a in raw {
+        args.push(a.clone())
+    }
+    let parsed = Parsed.new()
+    for flag in command.flags {
+        if flag.kind is .Bool {
+            if take_bool_flag(mut args, flag.name) {
+                parsed.flags.push(FlagEntry { name: flag.name.clone(), value: .Bool { value: true } })
+            }
+        } else if take_flag(mut args, flag.name)? is .Some(val) {
+            let parsed_val = parse_value(flag, val)?
+            parsed.flags.push(FlagEntry { name: flag.name.clone(), value: move parsed_val })
+        }
+    }
+    parsed.positionals = require_positionals(
+        args,
+        command.min_positionals,
+        command.max_positionals,
+        command.usage,
+    )?
+    parsed
+}
+
+priv fn run_inner(spec: AppSpec, raw_argv: Vec<str>) -> Outcome needs { Handlers } fails { axi_toolkit.errors.AxiError } {
+    let start: u64 = 0
+    if spec.noun is .Some(noun) {
+        if !raw_argv.is_empty() && raw_argv[0] == noun {
+            start = 1u64
+        }
+    }
+    let argv: Vec<str> = []
+    for i in start..raw_argv.len() {
+        argv.push(raw_argv[i].clone())
+    }
+    if argv.len() == 1u64 && argv[0] == "--help" {
+        let h = top_help(spec)
+        return .Verbatim { text: "$h\n" }
+    }
+    if argv.len() == 1u64 && (argv[0] == "-v" || argv[0] == "-V" || argv[0] == "--version") {
+        return .Verbatim { text: "${spec.version}\n" }
+    }
+    if argv.is_empty() {
+        match Handlers.home() {
+            .Some(.Ok(doc)) => return .Output { text: move doc },
+            .Some(.Err(err)) => fail err,
+            .None => {
+                let h = top_help(spec)
+                return .Verbatim { text: "$h\n" }
+            },
+        }
+    }
+    let word = argv[0]
+    if word.starts_with("-") {
+        fail axi_toolkit.errors.AxiError.usage("Flags must come after the command")
+            .and_recover(axi_toolkit.errors.Recovery.run(["<command>", "[args]", "[flags]"]))
+            .and_recover(
+                axi_toolkit.errors.Recovery.retry(word)
+                    .with_lead("Move")
+                    .with_purpose("after the command instead of before it"),
+            )
+    }
+    let rest_args: Vec<str> = []
+    for i in 1..argv.len() {
+        rest_args.push(argv[i].clone())
+    }
+    let cmd_idx = spec.find_index(word)
+    let has_help = for a in rest_args {
+        if a == "--help" {
+            break true
+        }
+    } else {
+        false
+    }
+    if has_help {
+        if cmd_idx is .Some(idx) {
+            let h = command_help(spec, spec.commands[idx])
+            return .Verbatim { text: "$h\n" }
+        }
+    }
+    if check_refusal(spec, word) is .Some(err) {
+        fail err
+    }
+    let idx = match cmd_idx {
+        .Some(i) => i,
+        .None => {
+            fail axi_toolkit.errors.AxiError.usage("Unknown command: $word")
+                .and_recover(
+                    axi_toolkit.errors.Recovery.retry("--help")
+                        .with_lead("Run")
+                        .with_purpose("to see available commands"),
+                )
+        },
+    }
+    let g_pair = parse_globals(spec.globals, rest_args)?
+    Handlers.resolve_context(g_pair.0)?
+    let parsed = parse_command(spec.commands[idx], g_pair.1)?
+    let doc = Handlers.command(spec.commands[idx], parsed)?
+    .Output { text: move doc }
+}
+
+/// Dispatch one invocation (`argv` excludes the program name; `std.os.args()` in Blood).
+pub fn run(spec: AppSpec, argv: Vec<str>) -> Outcome needs { Handlers } {
+    try {
+        run_inner(spec, argv)?
+    } catch {
+        e => .Failure { error: move e },
+    }
+}
+
+/// Dispatch, render, redact through `Boundary`, write to `std.sys.Stdio`, and return the exit code.
+pub fn execute(
+    spec: AppSpec,
+    argv: Vec<str>,
+    views: axi_toolkit.render.view.Views,
+) -> u8 needs { Handlers, axi_toolkit.redact.Boundary, std.sys.Stdio } {
+    let outcome = run(spec, argv)
+    let pair = outcome.render(spec, views)
+    let redacted = axi_toolkit.redact.redact(pair.0)
+    let written = try std.sys.Stdio.write_out_or_broken_pipe(redacted)
+    match written {
+        .Ok(_) => pair.1.to_u8(),
+        .Err(_) => pair.1.to_u8(),
+    }
+}

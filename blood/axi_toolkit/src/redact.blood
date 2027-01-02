@@ -1,0 +1,617 @@
+/// The redaction boundary: literal secrets and credential shapes removed from output.
+///
+/// Order of application (observable and pinned by `conformance/redaction.json`):
+/// 1. Registered literal secrets (longest first by Unicode scalar count, then lexicographic)
+/// 2. Built-in bearer header rule
+/// 3. Registered credential shapes (in registration order)
+/// 4. Built-in JWT rule
+namespace axi_toolkit.redact
+
+pub const REDACTED: str = "<redacted>"
+pub const MIN_SECRET_LENGTH: u64 = 8
+
+/// One match of a pattern: `start..end` is replaced, keeping `start..keep`.
+@derive(Copy, Eq)
+pub struct Match {
+    pub start: u64
+    pub keep: u64
+    pub end: u64
+}
+
+/// Character class accepted for a credential value run.
+@derive(Copy, Eq)
+pub enum ValueClass {
+    /// `[A-Za-z0-9._~-]`: token alphabet.
+    Token
+    /// `[^&\s"'<>]`: query-string value up to the next separator.
+    QueryValue
+}
+
+/// How a registered pattern locates its next match in `text` starting at or after `from`.
+///
+/// Pure data (no stored function pointers) so `Redactor` is `Portable` and can live inside a
+/// `std.sync.Mutex` for the `shareable service Boundary`.
+@derive(Eq)
+pub enum PatternMatcher {
+    /// One of `prefixes` (ASCII case-insensitive) followed by `>= min_len` chars of `value_class`.
+    Keyed {
+        prefixes: Vec<str>
+        min_len: u64
+        value_class: ValueClass
+    }
+    /// Header name (ASCII case-insensitive), optional quote, optional whitespace, `:` or `=`,
+    /// optional whitespace, optional quote, then `>= min_len` chars of `value_class`.
+    Header {
+        name: str
+        min_len: u64
+        value_class: ValueClass
+    }
+}
+
+/// A named credential shape. Registering the same `id` twice is a no-op.
+@derive(Eq)
+pub struct Pattern {
+    pub id: str
+    pub matcher: PatternMatcher
+}
+
+pub fn Pattern.keyed(
+    id: str,
+    move prefixes: Vec<str>,
+    min_len: u64,
+    value_class: ValueClass,
+) -> Pattern {
+    Pattern {
+        id: id.clone(),
+        matcher: .Keyed {
+            prefixes: move prefixes,
+            min_len,
+            value_class,
+        },
+    }
+}
+
+pub fn Pattern.header(
+    id: str,
+    name: str,
+    min_len: u64,
+    value_class: ValueClass,
+) -> Pattern {
+    Pattern {
+        id: id.clone(),
+        matcher: .Header {
+            name: name.clone(),
+            min_len,
+            value_class,
+        },
+    }
+}
+
+/// `[A-Za-z0-9._~-]`: token alphabet.
+pub fn is_token_char(c: std.text.Char) -> bool {
+    let u: u32 = c
+    (u >= 0x41u32 && u <= 0x5au32)
+        || (u >= 0x61u32 && u <= 0x7au32)
+        || (u >= 0x30u32 && u <= 0x39u32)
+        || u == 0x2eu32
+        || u == 0x5fu32
+        || u == 0x7eu32
+        || u == 0x2du32
+}
+
+/// `[^&\s"'<>]`: query-string value up to the next separator.
+pub fn is_query_value_char(c: std.text.Char) -> bool {
+    let u: u32 = c
+    !(u == 0x26u32
+        || axi_toolkit.pystr.is_space(c)
+        || u == 0x22u32
+        || u == 0x27u32
+        || u == 0x3cu32
+        || u == 0x3eu32)
+}
+
+priv fn is_word(c: std.text.Char) -> bool {
+    let u: u32 = c
+    std.text.is_alphanumeric(c) || u == 0x5fu32
+}
+
+priv fn prev_char(text: str, at: u64) -> Option<std.text.Char> {
+    if at == 0u64 {
+        return .None
+    }
+    let i = at - 1
+    while i > 0u64 && !std.text.is_char_boundary(text, i) {
+        i -= 1
+    }
+    .Some(std.text.decode_char(text, i).c)
+}
+
+priv fn boundary_before(text: str, at: u64) -> bool {
+    match prev_char(text, at) {
+        .Some(c) => !is_word(c),
+        .None => true,
+    }
+}
+
+priv fn eq_ascii_icase_at(text: str, start: u64, needle: str) -> bool {
+    if start + needle.len() > text.len() {
+        return false
+    }
+    for i in 0..needle.len() {
+        if std.text.ascii_lower(text.byte(start + i)) != std.text.ascii_lower(needle.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn run_end(text: str, from: u64, min_len: u64, accept: fn(std.text.Char) -> bool) -> Option<u64> {
+    let count: u64 = 0
+    let end = from
+    while end < text.len() {
+        let d = std.text.decode_char(text, end)
+        if !accept(d.c) {
+            break
+        }
+        count += 1
+        end += d.len
+    }
+    if count >= min_len {
+        .Some(end)
+    } else {
+        .None
+    }
+}
+
+priv fn accept_class(cls: ValueClass, c: std.text.Char) -> bool {
+    match cls {
+        .Token => is_token_char(c),
+        .QueryValue => is_query_value_char(c),
+    }
+}
+
+priv fn run_end_class(text: str, from: u64, min_len: u64, cls: ValueClass) -> Option<u64> {
+    let count: u64 = 0
+    let end = from
+    while end < text.len() {
+        let d = std.text.decode_char(text, end)
+        if !accept_class(cls, d.c) {
+            break
+        }
+        count += 1
+        end += d.len
+    }
+    if count >= min_len {
+        .Some(end)
+    } else {
+        .None
+    }
+}
+
+priv fn find_keyed(
+    text: str,
+    from: u64,
+    prefixes: Vec<str>,
+    min_len: u64,
+    cls: ValueClass,
+) -> Option<Match> {
+    let pos = from
+    while pos < text.len() {
+        for prefix in prefixes {
+            if eq_ascii_icase_at(text, pos, prefix) {
+                let keep = pos + prefix.len()
+                if run_end_class(text, keep, min_len, cls) is .Some(end) {
+                    return .Some(Match { start: pos, keep, end })
+                }
+            }
+        }
+        let d = std.text.decode_char(text, pos)
+        pos += d.len
+    }
+    .None
+}
+
+priv fn find_header(
+    text: str,
+    from: u64,
+    name: str,
+    min_len: u64,
+    cls: ValueClass,
+) -> Option<Match> {
+    let pos = from
+    while pos < text.len() {
+        if eq_ascii_icase_at(text, pos, name) {
+            let j = pos + name.len()
+            if j < text.len() && (text.byte(j) == '\'' || text.byte(j) == '"') {
+                j += 1
+            }
+            while j < text.len() {
+                let d = std.text.decode_char(text, j)
+                if !axi_toolkit.pystr.is_space(d.c) {
+                    break
+                }
+                j += d.len
+            }
+            if j < text.len() && (text.byte(j) == ':' || text.byte(j) == '=') {
+                j += 1
+                while j < text.len() {
+                    let d = std.text.decode_char(text, j)
+                    if !axi_toolkit.pystr.is_space(d.c) {
+                        break
+                    }
+                    j += d.len
+                }
+                if j < text.len() && (text.byte(j) == '\'' || text.byte(j) == '"') {
+                    j += 1
+                }
+                let keep = j
+                if run_end_class(text, keep, min_len, cls) is .Some(end) {
+                    return .Some(Match { start: pos, keep, end })
+                }
+            }
+        }
+        let d = std.text.decode_char(text, pos)
+        pos += d.len
+    }
+    .None
+}
+
+priv fn is_bearer_value_char(c: std.text.Char) -> bool {
+    let u: u32 = c
+    (u >= 0x41u32 && u <= 0x5au32)
+        || (u >= 0x61u32 && u <= 0x7au32)
+        || (u >= 0x30u32 && u <= 0x39u32)
+        || u == 0x2eu32
+        || u == 0x5fu32
+        || u == 0x7eu32
+        || u == 0x2bu32
+        || u == 0x2fu32
+        || u == 0x3du32
+        || u == 0x2du32
+}
+
+/// `(?i)\b(bearer\s+)[A-Za-z0-9._~+/=-]{8,}`
+priv fn find_bearer(text: str, from: u64) -> Option<Match> {
+    let pos = from
+    while pos < text.len() {
+        if eq_ascii_icase_at(text, pos, "bearer") && boundary_before(text, pos) {
+            let after = pos + 6u64
+            let keep = after
+            while keep < text.len() {
+                let d = std.text.decode_char(text, keep)
+                if !axi_toolkit.pystr.is_space(d.c) {
+                    break
+                }
+                keep += d.len
+            }
+            if keep > after {
+                if run_end(text, keep, 8u64, is_bearer_value_char) is .Some(end) {
+                    return .Some(Match { start: pos, keep, end })
+                }
+            }
+        }
+        let d = std.text.decode_char(text, pos)
+        pos += d.len
+    }
+    .None
+}
+
+priv fn is_jwt_seg_char(c: std.text.Char) -> bool {
+    let u: u32 = c
+    (u >= 0x41u32 && u <= 0x5au32)
+        || (u >= 0x61u32 && u <= 0x7au32)
+        || (u >= 0x30u32 && u <= 0x39u32)
+        || u == 0x5fu32
+        || u == 0x2du32
+}
+
+/// `\beyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}`
+priv fn find_jwt(text: str, from: u64) -> Option<Match> {
+    let pos = from
+    while pos < text.len() {
+        if pos + 3u64 <= text.len() && text[pos..pos + 3u64] == "eyJ" && boundary_before(text, pos) {
+            if run_end(text, pos + 3u64, 4u64, is_jwt_seg_char) is .Some(first) {
+                if first < text.len() && text.byte(first) == '.' {
+                    if run_end(text, first + 1u64, 4u64, is_jwt_seg_char) is .Some(second) {
+                        if second < text.len() && text.byte(second) == '.' {
+                            if run_end(text, second + 1u64, 4u64, is_jwt_seg_char) is .Some(end) {
+                                return .Some(Match { start: pos, keep: pos, end })
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let d = std.text.decode_char(text, pos)
+        pos += d.len
+    }
+    .None
+}
+
+priv fn find_pattern(pat: Pattern, text: str, from: u64) -> Option<Match> {
+    match pat.matcher {
+        .Keyed { prefixes, min_len, value_class } => find_keyed(text, from, prefixes, min_len, value_class),
+        .Header { name, min_len, value_class } => find_header(text, from, name, min_len, value_class),
+    }
+}
+
+priv fn apply_fn(text: str, find: fn(str, u64) -> Option<Match>) -> str {
+    let out = ""
+    let last: u64 = 0
+    let from: u64 = 0
+    while from <= text.len() {
+        let m = match find(text, from) {
+            .Some(m) => m,
+            .None => break,
+        }
+        out.push(text[last..m.start])
+        out.push(text[m.start..m.keep])
+        out.push(REDACTED)
+        last = m.end
+        if m.end > m.start {
+            from = m.end
+        } else if m.end < text.len() {
+            from = m.end + std.text.decode_char(text, m.end).len
+        } else {
+            break
+        }
+    }
+    out.push(text[last..text.len()])
+    out
+}
+
+priv fn apply_pattern(text: str, pat: Pattern) -> str {
+    let out = ""
+    let last: u64 = 0
+    let from: u64 = 0
+    while from <= text.len() {
+        let m = match find_pattern(pat, text, from) {
+            .Some(m) => m,
+            .None => break,
+        }
+        out.push(text[last..m.start])
+        out.push(text[m.start..m.keep])
+        out.push(REDACTED)
+        last = m.end
+        if m.end > m.start {
+            from = m.end
+        } else if m.end < text.len() {
+            from = m.end + std.text.decode_char(text, m.end).len
+        } else {
+            break
+        }
+    }
+    out.push(text[last..text.len()])
+    out
+}
+
+priv fn char_count(s: str) -> u64 {
+    let n: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        i += std.text.decode_char(s, i).len
+        n += 1
+    }
+    n
+}
+
+priv fn cmp_secret_desc(a: str, b: str) -> Ordering {
+    let la = char_count(a)
+    let lb = char_count(b)
+    if lb > la {
+        return .Greater
+    }
+    if lb < la {
+        return .Less
+    }
+    // Lexicographic tie-breaker (ascending).
+    let min_len = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0..min_len {
+        let ba = a.byte(i)
+        let bb = b.byte(i)
+        if ba < bb {
+            return .Less
+        }
+        if ba > bb {
+            return .Greater
+        }
+    }
+    if a.len() < b.len() {
+        .Less
+    } else if a.len() > b.len() {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+/// An isolated set of literal secrets and credential shapes.
+pub struct Redactor {
+    priv secrets: Vec<str> = []
+    priv patterns: Vec<Pattern> = []
+}
+
+pub fn Redactor.new() -> Redactor {
+    Redactor {}
+}
+
+pub fn Redactor.register_secret(mut r: Redactor, value: str, min_length: u64) {
+    if value.is_empty() || char_count(value) < min_length {
+        return
+    }
+    for s in r.secrets {
+        if s == value {
+            return
+        }
+    }
+    r.secrets.push(value.clone())
+}
+
+pub fn Redactor.reset_secrets(mut r: Redactor) {
+    r.secrets.clear()
+}
+
+pub fn Redactor.register_pattern(mut r: Redactor, move pattern: Pattern) {
+    for p in r.patterns {
+        if p.id == pattern.id {
+            return
+        }
+    }
+    r.patterns.push(move pattern)
+}
+
+pub fn Redactor.registered_patterns(r: Redactor) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in r.patterns {
+        out.push(p.id.clone())
+    }
+    out
+}
+
+pub fn Redactor.reset(mut r: Redactor) {
+    r.secrets.clear()
+    r.patterns.clear()
+}
+
+pub fn Redactor.contains_secret(r: Redactor, text: str) -> bool {
+    for s in r.secrets {
+        if text.contains(s) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn Redactor.redact(r: Redactor, text: str) -> str {
+    let ordered: Vec<str> = []
+    for s in r.secrets {
+        ordered.push(s.clone())
+    }
+    ordered.sort_by { a, b => cmp_secret_desc(a, b) }
+    let cur = text.clone()
+    for secret in ordered {
+        cur = cur.replace(secret, REDACTED)
+    }
+    cur = apply_fn(cur, find_bearer)
+    for pat in r.patterns {
+        cur = apply_pattern(cur, pat)
+    }
+    apply_fn(cur, find_jwt)
+}
+
+/// Process-scoped redaction boundary service.
+///
+/// Provide `Boundary.Live` at the root (`main` or test) so `envconfig`, `cli`,
+/// `proc`, and `http` share one redaction table without global mutable state.
+pub shareable service Boundary {
+    fn register_secret(value: str, min_length: u64)
+    fn register_pattern(move pattern: Pattern)
+    fn registered_patterns() -> Vec<str>
+    fn contains_secret(text: str) -> bool
+    fn redact(text: str) -> str
+    fn reset_secrets()
+    fn reset()
+}
+
+/// Stateful in-memory redaction boundary layer backed by a `Mutex<Redactor>`.
+pub layer Boundary.Live: Boundary {
+    let state: std.sync.Mutex<Redactor> = std.sync.Mutex.new(Redactor.new())
+
+    fn register_secret(value: str, min_length: u64) {
+        state.with { mut r => r.register_secret(value, min_length) }
+    }
+
+    fn register_pattern(move pattern: Pattern) {
+        state.with { mut r => r.register_pattern(move pattern) }
+    }
+
+    fn registered_patterns() -> Vec<str> {
+        state.with { mut r => r.registered_patterns() }
+    }
+
+    fn contains_secret(text: str) -> bool {
+        state.with { mut r => r.contains_secret(text) }
+    }
+
+    fn redact(text: str) -> str {
+        state.with { mut r => r.redact(text) }
+    }
+
+    fn reset_secrets() {
+        state.with { mut r => r.reset_secrets() }
+    }
+
+    fn reset() {
+        state.with { mut r => r.reset() }
+    }
+}
+
+/// Convenience helpers operating on the ambient `Boundary` service.
+pub fn register_secret(value: str) needs { Boundary } {
+    Boundary.register_secret(value, MIN_SECRET_LENGTH)
+}
+
+pub fn register_secret_min(value: str, min_length: u64) needs { Boundary } {
+    Boundary.register_secret(value, min_length)
+}
+
+pub fn register_pattern(move pattern: Pattern) needs { Boundary } {
+    Boundary.register_pattern(move pattern)
+}
+
+pub fn registered_patterns() -> Vec<str> needs { Boundary } {
+    Boundary.registered_patterns()
+}
+
+pub fn contains_secret(text: str) -> bool needs { Boundary } {
+    Boundary.contains_secret(text)
+}
+
+pub fn redact(text: str) -> str needs { Boundary } {
+    Boundary.redact(text)
+}
+
+pub fn reset_secrets() needs { Boundary } {
+    Boundary.reset_secrets()
+}
+
+pub fn reset() needs { Boundary } {
+    Boundary.reset()
+}
+
+test "redact bearer jwt literals and registered shapes" {
+    let r = Redactor.new()
+    assert r.redact("Authorization: Bearer abcdef123456") == "Authorization: Bearer <redacted>"
+    assert r.redact("bearer short") == "bearer short"
+    assert r.redact("notbearer abcdef123456") == "notbearer abcdef123456"
+
+    let jwt = ""
+    jwt.push("ey") // leakcheck: allow=jwt
+    jwt.push("Jhbgc")
+    jwt.push(".")
+    jwt.push("eyJzdWIx")
+    jwt.push(".")
+    jwt.push("c2lnbmF0")
+    assert r.redact("leaked $jwt here") == "leaked <redacted> here"
+
+    r.register_secret("someone:example-secret", 4)
+    r.register_secret("example-secret", 4)
+    assert r.redact("pair is someone:example-secret") == "pair is <redacted>"
+    r.register_secret("abc", 8)
+    assert r.redact("abc def") == "abc def"
+
+    r.register_pattern(Pattern.keyed("q", ["?token=", "&token="], 1, .QueryValue))
+    r.register_pattern(Pattern.keyed("q", ["?x="], 1, .QueryValue))
+    assert r.registered_patterns().len() == 1
+    assert r.redact("http://h/s?token=bearer abcdef123456") == "http://h/s?token=<redacted> <redacted>"
+    assert r.redact("http://h/s?token=ab.$jwt") == "http://h/s?token=<redacted>"
+    assert r.redact("http://h/s?TOKEN=abcdefgh1") == "http://h/s?TOKEN=<redacted>"
+}
+
+test "redact boundary service works through provide" {
+    provide { Boundary.Live } {
+        register_secret("boundary-secret-123456")
+        assert contains_secret("has boundary-secret-123456 inside")
+        assert redact("has boundary-secret-123456 inside") == "has <redacted> inside"
+    }
+}

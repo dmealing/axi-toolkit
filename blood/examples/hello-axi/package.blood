@@ -1,0 +1,9 @@
+Package {
+    name: "hello-axi"
+    version: "0.1.0"
+    entry: "hello_axi.main"
+    src: "src"
+    deps: [
+        Dep { name: "axi_toolkit" }
+    ]
+}

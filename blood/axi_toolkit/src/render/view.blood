@@ -1,0 +1,171 @@
+/// Stdout document views (lists, details, scalars, help blocks, error blocks) and UTF-16 truncation.
+namespace axi_toolkit.render.view
+
+/// Number of UTF-16 code units in `s` (`String.prototype.length`).
+pub fn utf16_len(s: str) -> u64 {
+    let units: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        let d = std.text.decode_char(s, i)
+        let u: u32 = d.c
+        units += if u >= 0x10000u32 { 2u64 } else { 1u64 }
+        i += d.len
+    }
+    units
+}
+
+/// Slice `s` to `n` UTF-16 code units, replacing a split surrogate pair with U+FFFD.
+pub fn slice_utf16(s: str, n: u64) -> str {
+    let out = ""
+    let units: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        let d = std.text.decode_char(s, i)
+        let u: u32 = d.c
+        let w: u64 = if u >= 0x10000u32 { 2u64 } else { 1u64 }
+        if units + w > n {
+            if units < n {
+                out.push("\u{fffd}")
+            }
+            break
+        }
+        std.text.push_char(mut out, d.c)
+        units += w
+        i += d.len
+    }
+    out
+}
+
+/// Shorten `text` to `limit` UTF-16 units with an escape-hatch hint.
+pub fn truncate(text: str, limit: u64, hint: str) -> str {
+    if text.is_empty() {
+        return ""
+    }
+    let total = utf16_len(text)
+    if total <= limit {
+        return text.clone()
+    }
+    let head = slice_utf16(text, limit)
+    "$head\n... (truncated, $total chars total - $hint)"
+}
+
+/// A view renderer bound to one set of TOON encoder options.
+@derive(Copy, Eq)
+pub struct Views {
+    pub options: axi_toolkit.toon.Options = axi_toolkit.toon.Options {}
+}
+
+pub fn Views.default() -> Views {
+    Views {}
+}
+
+pub fn Views.new(options: axi_toolkit.toon.Options) -> Views {
+    Views { options }
+}
+
+pub fn Views.toon_js() -> Views {
+    Views {
+        options: axi_toolkit.toon.Options { dialect: .ToonJs2 },
+    }
+}
+
+pub fn Views.list(v: Views, label: str, move rows: Vec<axi_toolkit.toon.Value>) -> str {
+    let doc = axi_toolkit.toon.Value.Object {
+        entries: [
+            axi_toolkit.toon.Entry {
+                key: label.clone(),
+                value: .Array { items: move rows },
+            },
+        ],
+    }
+    axi_toolkit.toon.encode_with(doc, v.options)
+}
+
+pub fn Views.detail(v: Views, label: str, move record: axi_toolkit.toon.Value) -> str {
+    let doc = axi_toolkit.toon.Value.Object {
+        entries: [
+            axi_toolkit.toon.Entry {
+                key: label.clone(),
+                value: move record,
+            },
+        ],
+    }
+    axi_toolkit.toon.encode_with(doc, v.options)
+}
+
+pub fn Views.scalar(v: Views, label: str, text: str) -> str {
+    let doc = axi_toolkit.toon.Value.Object {
+        entries: [
+            axi_toolkit.toon.Entry {
+                key: label.clone(),
+                value: .Str { value: text.clone() },
+            },
+        ],
+    }
+    axi_toolkit.toon.encode_with(doc, v.options)
+}
+
+/// Suggestions as a one-item-per-line array (`help[N]:\n  - item`), or `""` when empty.
+pub fn Views.help(v: Views, help_lines: Vec<str>) -> str {
+    if help_lines.is_empty() {
+        return ""
+    }
+    let out = "help[${help_lines.len()}]:"
+    for l in help_lines {
+        out.push("\n  - ")
+        out.push(axi_toolkit.toon.encode_scalar_with(.Str { value: l.clone() }, v.options))
+    }
+    out
+}
+
+/// Render an error block: `error:`, optional `code:`, optional `help[N]:`.
+pub fn Views.error(v: Views, err: axi_toolkit.errors.AxiError, tool: str) -> str {
+    let fields: Vec<axi_toolkit.toon.Entry> = [
+        axi_toolkit.toon.Entry {
+            key: "error",
+            value: .Str { value: err.message.clone() },
+        },
+    ]
+    if err.code is .Some(code) {
+        if !code.is_empty() {
+            fields.push(axi_toolkit.toon.Entry {
+                key: "code",
+                value: .Str { value: code.clone() },
+            })
+        }
+    }
+    let help = axi_toolkit.render.cli.lines(err.recovery, tool)
+    if !help.is_empty() {
+        fields.push(axi_toolkit.toon.Entry {
+            key: "help",
+            value: axi_toolkit.toon.Value.str_array(help),
+        })
+    }
+    axi_toolkit.toon.encode_with(.Object { entries: move fields }, v.options)
+}
+
+/// Join non-empty rendered blocks with `\n`.
+pub fn output(blocks: Vec<str>) -> str {
+    let non_empty: Vec<str> = []
+    for b in blocks {
+        if !b.is_empty() {
+            non_empty.push(b.clone())
+        }
+    }
+    std.text.join(non_empty, "\n")
+}
+
+test "view truncation and error block" {
+    assert utf16_len("a\u{1f600}b") == 4
+    assert slice_utf16("ab\u{1f600}c", 3) == "ab\u{fffd}"
+    assert slice_utf16("ab\u{1f600}c", 4) == "ab\u{1f600}"
+    assert truncate("short", 80, "h") == "short"
+    assert truncate("", 80, "h") == ""
+    let v = Views.default()
+    assert v.help([]) == ""
+    assert v.help(["a", "b, c"]) == "help[2]:\n  - a\n  - \"b, c\""
+    let e = axi_toolkit.errors.AxiError.not_found("no such thing")
+        .with_code("NOT_FOUND")
+        .and_recover(axi_toolkit.errors.Recovery.run(["list"]).with_purpose("to see what exists"))
+    assert v.error(e, "tool") == "error: no such thing\ncode: NOT_FOUND\nhelp[1]: Run `tool list` to see what exists"
+}

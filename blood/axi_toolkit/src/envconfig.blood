@@ -1,0 +1,439 @@
+/// Environment-only credentials, URL normalisation, userinfo splitting, and actionable failures.
+namespace axi_toolkit.envconfig
+
+pub const DEFAULT_TIMEOUT: f64 = 30.0
+
+pub const CODE_NOT_CONFIGURED: str = "NOT_CONFIGURED"
+pub const CODE_BAD_TOKEN: str = "BAD_TOKEN"
+pub const CODE_BAD_URL: str = "BAD_URL"
+
+@derive(Copy, Eq)
+pub enum Scheme {
+    Http
+    Https
+}
+
+pub fn Scheme.as_str(s: Scheme) -> str {
+    match s {
+        .Http => "http",
+        .Https => "https",
+    }
+}
+
+/// How one tool reads its credentials from the environment.
+pub struct CredentialSpec {
+    pub url_vars: Vec<str>
+    pub token_vars: Vec<str>
+    pub setup: Vec<axi_toolkit.errors.Recovery> = []
+    pub verify: Option<axi_toolkit.errors.Recovery> = .None
+    pub token_recovery: Vec<axi_toolkit.errors.Recovery> = []
+    pub default_scheme: Scheme = .Https
+    pub default_port: Option<u16> = .None
+    pub strip_path_suffix: str = ""
+    pub default_timeout: f64 = DEFAULT_TIMEOUT
+}
+
+pub fn CredentialSpec.new(move url_vars: Vec<str>, move token_vars: Vec<str>) -> CredentialSpec {
+    assert !url_vars.is_empty() && !token_vars.is_empty()
+    CredentialSpec {
+        url_vars: move url_vars,
+        token_vars: move token_vars,
+    }
+}
+
+/// Resolved, ready-to-use credentials.
+pub struct Credentials {
+    pub base_url: str
+    pub token: str
+    pub timeout: f64
+    pub url_var: str
+    pub token_var: str
+}
+
+/// Which variables are set, without ever revealing the credential.
+@derive(Eq)
+pub struct EnvironmentReport {
+    pub url_var: str
+    pub url_set: bool
+    pub token_var: str
+    pub token_set: bool
+}
+
+priv fn illegal_in_token(c: std.text.Char) -> bool {
+    let u: u32 = c
+    axi_toolkit.pystr.is_space(c) || u <= 0x1fu32 || u == 0x7fu32
+}
+
+priv fn has_illegal_token_char(s: str) -> bool {
+    let i: u64 = 0
+    while i < s.len() {
+        let d = std.text.decode_char(s, i)
+        if illegal_in_token(d.c) {
+            return true
+        }
+        i += d.len
+    }
+    false
+}
+
+/// First of `names` set to something non-blank in the ambient `std.sys.Env`.
+pub fn first_env(names: Vec<str>) -> Option<(str, str)> needs { std.sys.Env } {
+    for name in names {
+        if std.sys.Env.var(name) is .Some(raw) {
+            let stripped = axi_toolkit.pystr.strip(raw)
+            if !stripped.is_empty() {
+                return .Some((name.clone(), move stripped))
+            }
+        }
+    }
+    .None
+}
+
+/// First of `names` set to something non-blank in a `Map<str, str>`.
+pub fn first_env_map(names: Vec<str>, env: Map<str, str>) -> Option<(str, str)> {
+    for name in names {
+        if env.lookup(name) is .Some(raw) {
+            let stripped = axi_toolkit.pystr.strip(raw)
+            if !stripped.is_empty() {
+                return .Some((name.clone(), move stripped))
+            }
+        }
+    }
+    .None
+}
+
+priv fn rfind_byte(s: str, target: u8) -> Option<u64> {
+    let i = s.len()
+    while i > 0u64 {
+        i -= 1
+        if s.byte(i) == target {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Separate any `user:password@` prefix from a network location.
+pub fn split_userinfo(netloc: str) -> (str, str) {
+    match rfind_byte(netloc, '@') {
+        .Some(at) => (netloc[0..at].clone(), netloc[at + 1..netloc.len()].clone()),
+        .None => ("", netloc.clone()),
+    }
+}
+
+priv struct UrlParts {
+    scheme: str
+    netloc: str
+    path: str
+}
+
+priv fn is_scheme_char(b: u8) -> bool {
+    std.text.is_ascii_alnum(b) || b == '+' || b == '-' || b == '.'
+}
+
+/// Split a URL the way Python's `urllib.parse.urlsplit` splits it.
+priv fn urlsplit(raw_url: str) -> Option<UrlParts> {
+    // Strip leading C0 controls and space (<= 0x20).
+    let start: u64 = 0
+    while start < raw_url.len() && raw_url.byte(start) <= 0x20u8 {
+        start += 1
+    }
+    let cleaned = ""
+    for i in start..raw_url.len() {
+        let b = raw_url.byte(i)
+        if b != '\t' && b != '\r' && b != '\n' {
+            cleaned.push(raw_url[i..i + 1])
+        }
+    }
+    let rest = cleaned.clone()
+    let scheme = ""
+    if (try rest.find(":")).ok() is .Some(colon) {
+        if colon > 0u64 && std.text.is_ascii_alpha(rest.byte(0)) {
+            let valid = for i in 1..colon {
+                if !is_scheme_char(rest.byte(i)) {
+                    break false
+                }
+            } else {
+                true
+            }
+            if valid {
+                let head = rest[0..colon].clone()
+                scheme = std.text.ascii_lower_str(head)
+                rest = rest[colon + 1..rest.len()].clone()
+            }
+        }
+    }
+    let netloc = ""
+    if rest.starts_with("//") {
+        let after = rest[2..rest.len()]
+        let end = after.len()
+        for i in 0..after.len() {
+            let b = after.byte(i)
+            if b == '/' || b == '?' || b == '#' {
+                end = i
+                break
+            }
+        }
+        netloc = after[0..end].clone()
+        rest = after[end..after.len()].clone()
+        let has_open = netloc.contains("[")
+        let has_close = netloc.contains("]")
+        if (has_open && !has_close) || (has_close && !has_open) {
+            return .None
+        }
+    }
+    if (try rest.find("#")).ok() is .Some(hash) {
+        rest = rest[0..hash].clone()
+    }
+    if (try rest.find("?")).ok() is .Some(q) {
+        rest = rest[0..q].clone()
+    }
+    .Some(UrlParts {
+        scheme: move scheme,
+        netloc: move netloc,
+        path: move rest,
+    })
+}
+
+priv fn trim_trailing_slashes(s: str) -> str {
+    let end = s.len()
+    while end > 0u64 && s.byte(end - 1) == '/' {
+        end -= 1
+    }
+    s[0..end].clone()
+}
+
+priv fn first_setup(spec: CredentialSpec) -> Vec<axi_toolkit.errors.Recovery> {
+    if spec.setup.is_empty() {
+        []
+    } else {
+        [axi_toolkit.errors.Recovery.copy_rec(spec.setup[0])]
+    }
+}
+
+/// Accept a bare host, apply `spec`'s defaults, drop trailing path noise, and register any
+/// `user:password@` userinfo with the ambient redaction `Boundary`.
+pub fn normalize_base_url(
+    raw: str,
+    spec: CredentialSpec,
+) -> str needs { axi_toolkit.redact.Boundary } fails { axi_toolkit.errors.AxiError } {
+    let value = trim_trailing_slashes(axi_toolkit.pystr.strip(raw))
+    if !value.contains("://") {
+        let scheme = spec.default_scheme.as_str()
+        value = "$scheme://$value"
+    }
+    let parts = match urlsplit(value) {
+        .Some(p) => {
+            if p.netloc.is_empty() {
+                let rep = axi_toolkit.pystr.repr(value)
+                fail axi_toolkit.errors.AxiError.config("${spec.url_vars[0]} is not a usable URL: $rep")
+                    .with_code(CODE_BAD_URL)
+                    .with_recovery(first_setup(spec))
+            }
+            p
+        },
+        .None => {
+            let rep = axi_toolkit.pystr.repr(value)
+            fail axi_toolkit.errors.AxiError.config("${spec.url_vars[0]} is not a usable URL: $rep")
+                .with_code(CODE_BAD_URL)
+                .with_recovery(first_setup(spec))
+        },
+    }
+    if parts.scheme != "http" && parts.scheme != "https" {
+        let rep = axi_toolkit.pystr.repr(parts.scheme)
+        fail axi_toolkit.errors.AxiError.config("${spec.url_vars[0]} must use http or https, got $rep")
+            .with_code(CODE_BAD_URL)
+            .with_recovery(first_setup(spec))
+    }
+    let path = trim_trailing_slashes(parts.path)
+    if !spec.strip_path_suffix.is_empty() && path.ends_with(spec.strip_path_suffix) {
+        let cut = path.len() - spec.strip_path_suffix.len()
+        path = path[0..cut].clone()
+    }
+    let split = split_userinfo(parts.netloc)
+    let userinfo = split.0
+    let host = split.1
+    if !userinfo.is_empty() {
+        axi_toolkit.redact.register_secret_min(userinfo, 4u64)
+        if (try userinfo.find(":")).ok() is .Some(colon) {
+            let password = userinfo[colon + 1..userinfo.len()]
+            axi_toolkit.redact.register_secret_min(password, 4u64)
+        }
+    }
+    if spec.default_port is .Some(port) {
+        let after_bracket = match rfind_byte(host, ']') {
+            .Some(rb) => host[rb + 1..host.len()].clone(),
+            .None => host.clone(),
+        }
+        if !after_bracket.contains(":") {
+            let port_str = ""
+            std.text.push_u64(mut port_str, port.to_u64())
+            host = "$host:$port_str"
+        }
+    }
+    let out = path
+    if !host.is_empty() || !out.starts_with("//") {
+        if !out.is_empty() && !out.starts_with("/") {
+            out = "/$out"
+        }
+        out = "//$host$out"
+    }
+    "${parts.scheme}:$out"
+}
+
+/// Guidance offered when configuration is absent.
+pub fn setup_recovery(spec: CredentialSpec, include_verify: bool) -> Vec<axi_toolkit.errors.Recovery> {
+    let out = axi_toolkit.errors.copy_recoveries(spec.setup)
+    if include_verify {
+        if spec.verify is .Some(v) {
+            out.push(axi_toolkit.errors.Recovery.copy_rec(v))
+        }
+    }
+    out
+}
+
+priv fn load_resolved(
+    spec: CredentialSpec,
+    move url: Option<(str, str)>,
+    move token: Option<(str, str)>,
+    timeout: Option<f64>,
+) -> Credentials needs { axi_toolkit.redact.Boundary } fails { axi_toolkit.errors.AxiError } {
+    let missing: Vec<str> = []
+    if url.is_none() {
+        missing.push(spec.url_vars[0].clone())
+    }
+    if token.is_none() {
+        missing.push(spec.token_vars[0].clone())
+    }
+    if !missing.is_empty() {
+        let plural = if missing.len() > 1u64 { "are" } else { "is" }
+        let joined = std.text.join(missing, " and ")
+        fail axi_toolkit.errors.AxiError.config("$joined $plural not set in the environment")
+            .with_code(CODE_NOT_CONFIGURED)
+            .with_recovery(setup_recovery(spec, true))
+    }
+    let u_pair = match move url {
+        .Some(p) => move p,
+        .None => ("", ""),
+    }
+    let t_pair = match move token {
+        .Some(p) => move p,
+        .None => ("", ""),
+    }
+    let url_var = u_pair.0
+    let raw_url = u_pair.1
+    let token_var = t_pair.0
+    let tok = t_pair.1
+    if has_illegal_token_char(tok) {
+        fail axi_toolkit.errors.AxiError.config("${spec.token_vars[0]} contains whitespace or a control character")
+            .with_code(CODE_BAD_TOKEN)
+            .with_recovery(axi_toolkit.errors.copy_recoveries(spec.token_recovery))
+    }
+    axi_toolkit.redact.register_secret(tok)
+    let base_url = normalize_base_url(raw_url, spec)?
+    Credentials {
+        base_url: move base_url,
+        token: move tok,
+        timeout: timeout ?? spec.default_timeout,
+        url_var: move url_var,
+        token_var: move token_var,
+    }
+}
+
+/// Resolve credentials from the ambient `std.sys.Env`, registering the token with `Boundary`.
+pub fn load(
+    spec: CredentialSpec,
+    timeout: Option<f64>,
+) -> Credentials needs { std.sys.Env, axi_toolkit.redact.Boundary } fails { axi_toolkit.errors.AxiError } {
+    let url = first_env(spec.url_vars)
+    let token = first_env(spec.token_vars)
+    load_resolved(spec, move url, move token, timeout)?
+}
+
+/// Resolve credentials from an explicit `Map<str, str>`, registering the token with `Boundary`.
+pub fn load_from_map(
+    spec: CredentialSpec,
+    env: Map<str, str>,
+    timeout: Option<f64>,
+) -> Credentials needs { axi_toolkit.redact.Boundary } fails { axi_toolkit.errors.AxiError } {
+    let url = first_env_map(spec.url_vars, env)
+    let token = first_env_map(spec.token_vars, env)
+    load_resolved(spec, move url, move token, timeout)?
+}
+
+priv fn build_report(url: Option<(str, str)>, token: Option<(str, str)>) -> EnvironmentReport {
+    let url_set = url.is_some()
+    let url_var = match url {
+        .Some(p) => p.0.clone(),
+        .None => "",
+    }
+    let token_set = token.is_some()
+    let token_var = match token {
+        .Some(p) => p.0.clone(),
+        .None => "",
+    }
+    EnvironmentReport {
+        url_var: move url_var,
+        url_set,
+        token_var: move token_var,
+        token_set,
+    }
+}
+
+/// Report which variables are set in `std.sys.Env` without revealing any value.
+pub fn describe_environment(spec: CredentialSpec) -> EnvironmentReport needs { std.sys.Env } {
+    build_report(first_env(spec.url_vars), first_env(spec.token_vars))
+}
+
+/// Report which variables are set in an explicit map without revealing any value.
+pub fn describe_environment_from_map(spec: CredentialSpec, env: Map<str, str>) -> EnvironmentReport {
+    build_report(first_env_map(spec.url_vars, env), first_env_map(spec.token_vars, env))
+}
+
+/// Primary absent variable names from `std.sys.Env`.
+pub fn missing_vars(spec: CredentialSpec) -> Vec<str> needs { std.sys.Env } {
+    let d = describe_environment(spec)
+    let out: Vec<str> = []
+    if !d.url_set {
+        out.push(spec.url_vars[0].clone())
+    }
+    if !d.token_set {
+        out.push(spec.token_vars[0].clone())
+    }
+    out
+}
+
+/// Primary absent variable names from an explicit map.
+pub fn missing_vars_from_map(spec: CredentialSpec, env: Map<str, str>) -> Vec<str> {
+    let d = describe_environment_from_map(spec, env)
+    let out: Vec<str> = []
+    if !d.url_set {
+        out.push(spec.url_vars[0].clone())
+    }
+    if !d.token_set {
+        out.push(spec.token_vars[0].clone())
+    }
+    out
+}
+
+test "envconfig normalize and load" {
+    provide { axi_toolkit.redact.Boundary.Live } {
+        let s = CredentialSpec {
+            url_vars: ["EX_URL", "EX_SERVER"],
+            token_vars: ["EX_TOKEN"],
+            setup: [axi_toolkit.errors.Recovery.set_env("EX_URL", "the base URL")],
+            strip_path_suffix: "/api",
+        }
+        assert normalize_base_url("host.example.com", s)? == "https://host.example.com"
+        assert normalize_base_url("https://host.example.com/api/", s)? == "https://host.example.com"
+        assert normalize_base_url("https://proxy.example.com/prefix", s)? == "https://proxy.example.com/prefix"
+
+        let env = Map.new<str, str>()
+        env.insert("EX_SERVER", " h.example.com ")
+        env.insert("EX_TOKEN", " probe-0123456789 ")
+        let c = load_from_map(s, env, .Some(5.5))?
+        assert c.url_var == "EX_SERVER"
+        assert c.timeout == 5.5
+        assert axi_toolkit.redact.contains_secret("x probe-0123456789 y")
+    }
+}

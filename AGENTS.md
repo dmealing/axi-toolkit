@@ -3,7 +3,7 @@
 This file is the project's committed home for project-intrinsic agent knowledge: build,
 test, release, architecture, and sharp-edge notes that should travel with the code.
 
-**Layout.** The Python package is in `python/`, the TypeScript package in `ts/`, the Rust crate in `rust/`, and the shared
+**Layout.** The Python package is in `python/`, the TypeScript package in `ts/`, the Rust crate in `rust/`, the Blood workspace in `blood/`, and the shared
 language-neutral `conformance/` pack at the root beside the repository-wide tooling:
 `scripts/leakcheck.py`, `scripts/commitcheck.py`, `scripts/ci-local.sh`,
 `scripts/install-hooks.sh`, `vendor/`, `.githooks/`, `.github/` and the release-please files.
@@ -13,7 +13,9 @@ Every other path below (`src/`, `tests/`, `metaobjects/`, `models/`, `pyproject.
 `conformance/` pack and the Python package's TOON fixtures in place (no copy of either; the one exception is its older spec v4.1.1 fixture set under
 `rust/tests/fixtures/`, kept on its own checksums), is
 `publish = false`, and is deliberately outside release-please; `scripts/ci-local.sh --only rsfmt
---only rstest` checks it.
+--only rstest` checks it. The Blood workspace likewise reads `conformance/` and the Python
+package's TOON fixtures in place, is outside release-please, and is checked by
+`scripts/ci-local.sh --only bloodlint --only bloodtest`.
 
 ## The hard constraint: this repository is public and must stay generic
 

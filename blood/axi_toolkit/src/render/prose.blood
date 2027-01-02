@@ -1,0 +1,85 @@
+/// Recovery intent rendered as a prose sentence for a non-shell caller.
+namespace axi_toolkit.render.prose
+
+/// Render one recovery as a sentence naming `tool`.
+pub fn sentence(recovery: axi_toolkit.errors.Recovery, tool: str) -> str {
+    match recovery {
+        .Run { args, purpose, lead, .. } => {
+            let cmd = std.text.join(args, " ")
+            if lead != axi_toolkit.errors.DEFAULT_RUN_LEAD {
+                let cap = axi_toolkit.pystr.capitalise(lead)
+                let t = tail(purpose)
+                return terminate("$cap $tool's `$cmd`$t")
+            }
+            if !purpose.is_empty() {
+                let cap = axi_toolkit.pystr.capitalise(purpose)
+                return terminate("$cap, use $tool's `$cmd` command")
+            }
+            terminate("Use $tool's `$cmd` command")
+        },
+        .Retry { fragment, purpose, lead, .. } => {
+            let t = tail(purpose)
+            if lead == axi_toolkit.errors.DEFAULT_RETRY_LEAD {
+                return terminate("Run the same $tool command again with `$fragment`$t")
+            }
+            let cap = axi_toolkit.pystr.capitalise(lead)
+            terminate("$cap `$fragment`$t, then run it again with $tool")
+        },
+        .SetEnv { variable, describes, example, reference } => {
+            let out = "$tool reads $variable from the environment: set it to $describes"
+            if !example.is_empty() {
+                out.push(", e.g. ")
+                out.push(example)
+            }
+            if !reference.is_empty() {
+                out.push("; see ")
+                out.push(reference)
+            }
+            terminate(move out)
+        },
+        .Choose { label, values } => {
+            let cap = axi_toolkit.pystr.capitalise(label)
+            let joined = std.text.join(values, ", ")
+            terminate("$cap: $joined")
+        },
+        .Note { text } => terminate(text.replace(axi_toolkit.errors.TOOL_SLOT, tool)),
+    }
+}
+
+/// Render every recovery in order as prose sentences naming `tool`.
+pub fn sentences(recoveries: Vec<axi_toolkit.errors.Recovery>, tool: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for r in recoveries {
+        out.push(sentence(r, tool))
+    }
+    out
+}
+
+priv fn tail(purpose: str) -> str {
+    if purpose.is_empty() {
+        ""
+    } else {
+        " $purpose"
+    }
+}
+
+priv fn terminate(move text: str) -> str {
+    if text.is_empty() {
+        return text
+    }
+    let last = text.byte(text.len() - 1)
+    if last == '.' || last == '!' || last == '?' || last == ':' {
+        text
+    } else {
+        let out = move text
+        out.push(".")
+        out
+    }
+}
+
+test "render prose basic" {
+    let r = axi_toolkit.errors.Recovery.run(["area", "list"]).with_purpose("to see each area's id")
+    assert sentence(r, "example-axi") == "To see each area's id, use example-axi's `area list` command."
+    let c = axi_toolkit.errors.Recovery.choose("did you mean", ["a", "b"])
+    assert sentence(c, "x") == "Did you mean: a, b."
+}

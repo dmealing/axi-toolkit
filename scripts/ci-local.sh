@@ -23,6 +23,8 @@
 #   tspack        ts/: build, then what npm pack would ship, publint and attw (esm-only profile)
 #   rsfmt         the Rust crate in rust/: cargo fmt --check, then clippy over every target, -D warnings
 #   rstest        rust/: cargo test, then the crate's packaged file list (cargo package --list)
+#   bloodlint     the Blood workspace in blood/: blood check and blood lint (pinned v0.0.30)
+#   bloodtest     blood/: blood test (conformance + unit), build hello-axi, byte-for-byte Python parity
 #
 # Usage:
 #   scripts/ci-local.sh                        # every section
@@ -99,7 +101,7 @@ set -uo pipefail
 root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 cd "$root" || exit 1
 
-SECTIONS=(leakcheck commits lint test requirements verify metagen drift tslint tstest tspack rsfmt rstest)
+SECTIONS=(leakcheck commits lint test requirements verify metagen drift tslint tstest tspack rsfmt rstest bloodlint bloodtest)
 METAOBJECTS_PIN=$(grep -m1 '^metaobjects==' python/dev-constraints.txt) ||
   { echo "ci-local: python/dev-constraints.txt pins no metaobjects==" >&2; exit 1; }
 METAOBJECTS=${METAOBJECTS:-$METAOBJECTS_PIN}
@@ -346,6 +348,29 @@ sec_rstest() {
   rs_target
   cargo test --manifest-path rust/Cargo.toml --all-features
   cargo package --manifest-path rust/Cargo.toml --list --allow-dirty
+}
+
+# THE BLOOD WORKSPACE. blood/ is a fourth implementation, read-only against conformance/
+# and the Python package's TOON fixtures in place. Nothing is installed system-wide or in
+# $HOME: blood/scripts/fetch-toolchain.sh verifies SHA-256 and unpacks the pinned Blood
+# compiler (and Clang >= 18 when none is on PATH) into git-ignored blood/.toolchain/, and
+# throwaway binaries go under $DEV_SCRATCH and are removed when the section ends.
+sec_bloodlint() {
+  cd "$root/blood" || return 1
+  ./scripts/fetch-toolchain.sh
+  ./scripts/blood.sh check
+  ./scripts/blood.sh lint
+}
+
+sec_bloodtest() {
+  cd "$root/blood" || return 1
+  ./scripts/fetch-toolchain.sh
+  ./scripts/blood.sh test
+  # Not local, for the reason the comment under sec_test gives.
+  blood_tmp=$(mktemp -d "${DEV_SCRATCH:-${TMPDIR:-/tmp}}/axi-blood.XXXXXX")
+  trap 'rm -rf "$blood_tmp"' EXIT
+  ./scripts/blood.sh build hello_axi.main -o "$blood_tmp/hello-axi"
+  python3 ./scripts/test-hello-parity.py "$blood_tmp/hello-axi"
 }
 
 # Each section runs in its own subshell under `set -e`, so its first failing

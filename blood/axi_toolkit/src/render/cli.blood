@@ -1,0 +1,230 @@
+/// Recovery intent rendered for a shell, and parsed back from a shell line.
+namespace axi_toolkit.render.cli
+
+priv const EXAMPLE: str = ", e.g. "
+priv const REFERENCE: str = "; see "
+
+/// Render one recovery as the line `tool` prints.
+pub fn line(recovery: axi_toolkit.errors.Recovery, tool: str) -> str {
+    match recovery {
+        .Run { args, purpose, lead, separator } => {
+            let cmd = tool.clone()
+            for a in args {
+                cmd.push(" ")
+                cmd.push(a)
+            }
+            let head = "$lead `$cmd`"
+            with_tail(move head, purpose, separator)
+        },
+        .Retry { fragment, purpose, lead, separator } => {
+            let head = "$lead `$fragment`"
+            with_tail(move head, purpose, separator)
+        },
+        .SetEnv { variable, describes, example, reference } => {
+            let out = "Set $variable to $describes"
+            if !example.is_empty() {
+                out.push(EXAMPLE)
+                out.push(example)
+            }
+            if !reference.is_empty() {
+                out.push(REFERENCE)
+                out.push(reference)
+            }
+            out
+        },
+        .Choose { label, values } => {
+            let joined = std.text.join(values, ", ")
+            "$label: $joined"
+        },
+        .Note { text } => text.replace(axi_toolkit.errors.TOOL_SLOT, tool),
+    }
+}
+
+/// Render every recovery in order as lines for `tool`.
+pub fn lines(recoveries: Vec<axi_toolkit.errors.Recovery>, tool: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for r in recoveries {
+        out.push(line(r, tool))
+    }
+    out
+}
+
+priv fn with_tail(move head: str, purpose: str, separator: str) -> str {
+    if !purpose.is_empty() || separator != axi_toolkit.errors.DEFAULT_SEPARATOR {
+        let out = move head
+        out.push(separator)
+        out.push(purpose)
+        out
+    } else {
+        head
+    }
+}
+
+/// Parse a shell recovery line printed by `tool` back into structured `Recovery` intent.
+pub fn parse(text: str, tool: str) -> axi_toolkit.errors.Recovery fails { axi_toolkit.errors.RecoveryError } {
+    if axi_toolkit.pystr.is_blank(text) {
+        fail axi_toolkit.errors.RecoveryError { message: "an empty line is not a recovery" }
+    }
+    let structured: Option<axi_toolkit.errors.Recovery> = match parse_set_env(text) {
+        .Some(r) => .Some(move r),
+        .None => parse_backticked(text, tool),
+    }
+    if structured is .Some(r) {
+        if !names_tool_outside_command(r, tool) {
+            return r
+        }
+    }
+    let replaced = text.replace(tool, axi_toolkit.errors.TOOL_SLOT)
+    axi_toolkit.errors.Recovery.note(replaced)?
+}
+
+/// Parse several lines.
+pub fn parse_all(texts: Vec<str>, tool: str) -> Vec<axi_toolkit.errors.Recovery> fails { axi_toolkit.errors.RecoveryError } {
+    let out: Vec<axi_toolkit.errors.Recovery> = []
+    for t in texts {
+        out.push(parse(t, tool)?)
+    }
+    out
+}
+
+priv fn rfind_str(hay: str, needle: str) -> Option<u64> {
+    let found: Option<u64> = .None
+    let pos: u64 = 0
+    while pos <= hay.len() {
+        let next = match (try hay.find_from(needle, pos)).ok() {
+            .Some(i) => i,
+            .None => break,
+        }
+        found = .Some(next)
+        pos = next + 1
+    }
+    found
+}
+
+priv fn parse_set_env(text: str) -> Option<axi_toolkit.errors.Recovery> {
+    if !text.starts_with("Set ") {
+        return .None
+    }
+    let rest = text[4..text.len()]
+    if rest.is_empty() || !std.text.is_ascii_upper(rest.byte(0)) {
+        return .None
+    }
+    let var_len: u64 = 1
+    while var_len < rest.len() {
+        let b = rest.byte(var_len)
+        if !(std.text.is_ascii_upper(b) || std.text.is_ascii_digit(b) || b == '_') {
+            break
+        }
+        var_len += 1
+    }
+    let variable = rest[0..var_len].clone()
+    let after_var = rest[var_len..rest.len()]
+    if !after_var.starts_with(" to ") {
+        return .None
+    }
+    let body = after_var[4..after_var.len()].clone()
+    if body.is_empty() || body.contains("\n") {
+        return .None
+    }
+    let example = ""
+    let reference = ""
+    if rfind_str(body, REFERENCE) is .Some(i) {
+        reference = body[i + REFERENCE.len()..body.len()].clone()
+        body = body[0..i].clone()
+    }
+    if rfind_str(body, EXAMPLE) is .Some(i) {
+        example = body[i + EXAMPLE.len()..body.len()].clone()
+        body = body[0..i].clone()
+    }
+    if body.is_empty() {
+        return .None
+    }
+    .Some(.SetEnv {
+        variable: move variable,
+        describes: move body,
+        example: move example,
+        reference: move reference,
+    })
+}
+
+priv fn split_tail(rest: str) -> (str, str) {
+    if rest.is_empty() {
+        return (axi_toolkit.errors.DEFAULT_SEPARATOR, "")
+    }
+    match (try rest.find(" ")).ok() {
+        .None => (rest.clone(), ""),
+        .Some(i) => (rest[0..i + 1].clone(), rest[i + 1..rest.len()].clone()),
+    }
+}
+
+priv fn parse_backticked(text: str, tool: str) -> Option<axi_toolkit.errors.Recovery> {
+    let open = match (try text.find("`")).ok() {
+        .Some(i) => i,
+        .None => return .None,
+    }
+    let close = match (try text.find_from("`", open + 1)).ok() {
+        .Some(i) => i,
+        .None => return .None,
+    }
+    let raw_lead = text[0..open]
+    let body = text[open + 1..close]
+    let rest = text[close + 1..text.len()].clone()
+    if !raw_lead.ends_with(" ") {
+        return .None
+    }
+    let lead = raw_lead[0..raw_lead.len() - 1].clone()
+    let tail = split_tail(rest)
+    let is_tool_cmd = body == tool || (body.starts_with(tool) && body.len() > tool.len() && body.byte(tool.len()) == ' ')
+    if is_tool_cmd {
+        let after_tool = body[tool.len()..body.len()]
+        let args = axi_toolkit.pystr.split(after_tool)
+        if args.is_empty() {
+            return .None
+        }
+        return .Some(.Run {
+            args: move args,
+            purpose: tail.1.clone(),
+            lead: move lead,
+            separator: tail.0.clone(),
+        })
+    }
+    if body.is_empty() {
+        return .None
+    }
+    .Some(.Retry {
+        fragment: body.clone(),
+        purpose: tail.1.clone(),
+        lead: move lead,
+        separator: tail.0.clone(),
+    })
+}
+
+priv fn names_tool_outside_command(r: axi_toolkit.errors.Recovery, tool: str) -> bool {
+    match r {
+        .Run { lead, purpose, .. } => lead.contains(tool) || purpose.contains(tool),
+        .Retry { fragment, purpose, lead, .. } => {
+            lead.contains(tool) || purpose.contains(tool) || fragment.contains(tool)
+        },
+        .SetEnv { describes, .. } => describes.contains(tool),
+        .Choose { .. } => false,
+        .Note { text } => text.contains(tool),
+    }
+}
+
+test "render cli round trip" {
+    let r = axi_toolkit.errors.Recovery.run(["area", "list"]).with_purpose("to see each area's id")
+    assert line(r, "t1") == "Run `t1 area list` to see each area's id"
+    assert line(r, "t2") == "Run `t2 area list` to see each area's id"
+    let samples = [
+        "Run `example-axi doctor`.",
+        "Raise the limit with `example-axi --timeout 60 <command>`",
+        "Run the command again with `--limit 50`",
+        "Set HA_URL to your base URL, e.g. export HA_URL=https://host.example.com",
+        "Retry the command; a dropped connection is often a one-off",
+        " `--x`",
+    ]
+    for s in samples {
+        let parsed = parse(s, "example-axi")?
+        assert line(parsed, "example-axi") == s
+    }
+}

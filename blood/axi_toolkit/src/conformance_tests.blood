@@ -1,0 +1,616 @@
+/// Shared conformance pack tests reading `../conformance/*.json` in place.
+///
+/// Every expected value comes directly from the repository's `conformance/` pack
+/// written by the Python reference; nothing is copied or weakened.
+namespace axi_toolkit.conformance
+
+priv fn conformance_dir() -> str needs { std.sys.Env } {
+    match std.sys.Env.var("AXI_CONFORMANCE_DIR") {
+        .Some(d) => if d.is_empty() { "../conformance" } else { d },
+        .None => "../conformance",
+    }
+}
+
+priv fn read_json_file(path: str) -> std.json.Value needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let text = std.sys.Fs.read_text(path)?
+    std.json.Value.parse(text)?
+}
+
+priv fn load_pack(name: str) -> std.json.Value needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let path = std.path.join(conformance_dir(), name)
+    read_json_file(path)?
+}
+
+priv fn j_get(v: std.json.Value, key: str) -> std.json.Value fails { NotFound } {
+    v.get(key)?
+}
+
+priv fn j_str(v: std.json.Value, key: str) -> str fails { NotFound } {
+    let f = v.get(key)?
+    f.as_str() ?? ""
+}
+
+priv fn j_opt_str(v: std.json.Value, key: str) -> Option<str> {
+    let f = match (try v.get(key)).ok() {
+        .Some(x) => x,
+        .None => return .None,
+    }
+    f.as_str()
+}
+
+priv fn j_bool(v: std.json.Value, key: str) -> bool fails { NotFound } {
+    let f = v.get(key)?
+    f.as_bool() ?? false
+}
+
+priv fn j_i64(v: std.json.Value, key: str) -> i64 fails { NotFound } {
+    let f = v.get(key)?
+    f.as_i64() ?? 0i64
+}
+
+priv fn j_u64(v: std.json.Value, key: str) -> u64 fails { NotFound } {
+    let f = v.get(key)?
+    f.as_u64() ?? 0u64
+}
+
+priv fn j_f64(v: std.json.Value, key: str) -> f64 fails { NotFound } {
+    let f = v.get(key)?
+    f.as_f64() ?? 0.0
+}
+
+priv fn j_strings(v: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    if v is .List { items } {
+        for i in 0..items.len() {
+            if items[i].as_str() is .Some(s) {
+                out.push(move s)
+            }
+        }
+    }
+    out
+}
+
+priv fn j_list_len(v: std.json.Value) -> u64 {
+    match v {
+        .List { items } => items.len(),
+        _ => 0u64,
+    }
+}
+
+priv fn j_recovery(v: std.json.Value) -> axi_toolkit.errors.Recovery fails { axi_toolkit.errors.RecoveryError } {
+    axi_toolkit.errors.Recovery.from_value(axi_toolkit.toon.Value.from_json(v))?
+}
+
+priv fn j_recoveries(v: std.json.Value) -> Vec<axi_toolkit.errors.Recovery> fails { axi_toolkit.errors.RecoveryError } {
+    let out: Vec<axi_toolkit.errors.Recovery> = []
+    if v is .List { items } {
+        for i in 0..items.len() {
+            out.push(j_recovery(items[i])?)
+        }
+    }
+    out
+}
+
+priv fn str_vec_eq(a: Vec<str>, b: Vec<str>) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+/// Verify every file listed in a `sha256sum`-format file matches its on-disk digest, and that
+/// no extra `.json` file exists in `dir`.
+pub fn verify_checksums(checksum_path: str, dir: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let text = std.sys.Fs.read_text(checksum_path)?
+    let lines = text.lines()
+    let listed: Vec<str> = []
+    let bad: Vec<str> = []
+    for line in lines {
+        if line.is_empty() {
+            continue
+        }
+        let sep = match (try line.find("  ")).ok() {
+            .Some(i) => i,
+            .None => {
+                bad.push("malformed checksum line: $line")
+                continue
+            },
+        }
+        let want = line[0..sep]
+        let name = line[sep + 2u64..line.len()].clone()
+        listed.push(name.clone())
+        let file_path = std.path.join(dir, name)
+        let bytes = std.sys.Fs.read(file_path)?
+        let got = std.enc.hex_32(std.crypto.sha256(bytes.view_of()))
+        if got != want {
+            bad.push("$name: expected $want, got $got")
+        }
+    }
+    let entries = std.sys.Fs.list(dir)?
+    for e in entries {
+        if e.name.ends_with(".json") {
+            let found = for l in listed {
+                if l == e.name {
+                    break true
+                }
+            } else {
+                false
+            }
+            if !found {
+                bad.push("unlisted json file: ${e.name}")
+            }
+        }
+    }
+    bad
+}
+
+test "conformance pack checksums match files on disk" {
+    provide { std.sys.Host } {
+        let dir = conformance_dir()
+        let bad = verify_checksums(std.path.join(dir, "checksums.txt"), dir)?
+        assert bad.is_empty()
+    }
+}
+
+test "conformance errors.json" {
+    provide { std.sys.Host } {
+        let p = load_pack("errors.json")?
+        let exit_codes = j_get(p, "exit_codes")?
+        assert j_i64(exit_codes, "EXIT_OK")? == axi_toolkit.errors.EXIT_OK.to_i64()
+        assert j_i64(exit_codes, "EXIT_ERROR")? == axi_toolkit.errors.EXIT_ERROR.to_i64()
+        assert j_i64(exit_codes, "EXIT_USAGE")? == axi_toolkit.errors.EXIT_USAGE.to_i64()
+        assert str_vec_eq(j_strings(j_get(p, "kinds")?), axi_toolkit.errors.kinds())
+        assert j_str(p, "tool_slot")? == axi_toolkit.errors.TOOL_SLOT
+        assert str_vec_eq(j_strings(j_get(p, "classes")?), axi_toolkit.errors.classes())
+        assert j_str(p, "unclassified")? == axi_toolkit.errors.CLASS_UNCLASSIFIED
+
+        let exceptions = j_get(p, "exceptions")?
+        assert j_list_len(exceptions) == 8u64
+        assert axi_toolkit.errors.ErrorKind.all().len() == 8u64
+        if exceptions is .List { items } {
+            for i in 0..items.len() {
+                let name = j_str(items[i], "name")?
+                let kind = match axi_toolkit.errors.ErrorKind.from_name(name) {
+                    .Some(k) => k,
+                    .None => {
+                        assert false
+                        axi_toolkit.errors.ErrorKind.Axi
+                    },
+                }
+                assert kind.exit_code().to_i64() == j_i64(items[i], "exit_code")?
+            }
+        }
+
+        let fc = j_get(p, "fault_classes")?
+        let table: Vec<axi_toolkit.errors.FaultEntry> = []
+        if j_get(fc, "table")? is .Object { keys, values } {
+            for i in 0..keys.len() {
+                table.push(axi_toolkit.errors.FaultEntry {
+                    code: keys[i].clone(),
+                    class: values[i].as_str() ?? "",
+                })
+            }
+        }
+        let fc_cases = j_get(fc, "cases")?
+        assert j_list_len(fc_cases) == 6u64
+        if fc_cases is .List { items } {
+            for i in 0..items.len() {
+                let got = axi_toolkit.errors.fault_class(j_opt_str(items[i], "code"), table)
+                assert got == j_str(items[i], "expected")?
+            }
+        }
+
+        let err_dicts = j_get(p, "error_dicts")?
+        assert j_list_len(err_dicts) == 3u64
+        if err_dicts is .List { items } {
+            for i in 0..items.len() {
+                let exc = j_str(items[i], "exception")?
+                let kind = match axi_toolkit.errors.ErrorKind.from_name(exc) {
+                    .Some(k) => k,
+                    .None => {
+                        assert false
+                        axi_toolkit.errors.ErrorKind.Axi
+                    },
+                }
+                let err = axi_toolkit.errors.AxiError.new(kind, j_str(items[i], "message")?)
+                    .with_recovery(j_recoveries(j_get(items[i], "recovery")?)?)
+                if j_opt_str(items[i], "code") is .Some(code) {
+                    err = err.with_code(code)
+                }
+                let want = axi_toolkit.toon.Value.from_json(j_get(items[i], "expected")?)
+                assert axi_toolkit.toon.Value.equals(err.to_value(), want)
+            }
+        }
+    }
+}
+
+priv fn check_renders(r: axi_toolkit.errors.Recovery, renders: std.json.Value) fails { NotFound } {
+    if renders is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let tool = keys[i]
+            let expected = values[i]
+            assert axi_toolkit.render.cli.line(r, tool) == j_str(expected, "line")?
+            assert axi_toolkit.render.prose.sentence(r, tool) == j_str(expected, "sentence")?
+        }
+    }
+}
+
+test "conformance render-rules.json" {
+    provide { std.sys.Host } {
+        let p = load_pack("render-rules.json")?
+
+        let cases = j_get(p, "cases")?
+        assert j_list_len(cases) == 23u64
+        if cases is .List { items } {
+            for i in 0..items.len() {
+                let raw_rec = j_get(items[i], "recovery")?
+                let r = j_recovery(raw_rec)?
+                assert axi_toolkit.toon.Value.equals(
+                    r.to_value(),
+                    axi_toolkit.toon.Value.from_json(raw_rec),
+                )
+                assert r.mentions_tool() == j_bool(items[i], "mentions_tool")?
+                check_renders(r, j_get(items[i], "renders")?)?
+                let a = axi_toolkit.render.cli.line(r, "one-tool")
+                let b = axi_toolkit.render.cli.line(r, "two-tool")
+                assert (a != b) == r.mentions_tool()
+            }
+        }
+
+        let hw = j_get(p, "hand_written")?
+        assert j_list_len(hw) == 10u64
+        if hw is .List { items } {
+            for i in 0..items.len() {
+                let r = j_recovery(j_get(items[i], "input")?)?
+                let want = axi_toolkit.toon.Value.from_json(j_get(items[i], "recovery")?)
+                assert axi_toolkit.toon.Value.equals(r.to_value(), want)
+                check_renders(r, j_get(items[i], "renders")?)?
+            }
+        }
+
+        let rejected = j_get(p, "rejected")?
+        assert j_list_len(rejected) == 15u64
+        if rejected is .List { items } {
+            for i in 0..items.len() {
+                let input = axi_toolkit.toon.Value.from_json(j_get(items[i], "input")?)
+                let res = try axi_toolkit.errors.Recovery.from_value(input)
+                assert res.is_err()
+            }
+        }
+
+        let parses = j_get(p, "parse")?
+        assert j_list_len(parses) == 14u64
+        if parses is .List { items } {
+            for i in 0..items.len() {
+                let tool = j_str(items[i], "tool")?
+                let line = j_str(items[i], "line")?
+                let r = axi_toolkit.render.cli.parse(line, tool)?
+                let want = axi_toolkit.toon.Value.from_json(j_get(items[i], "intent")?)
+                assert axi_toolkit.toon.Value.equals(r.to_value(), want)
+                assert axi_toolkit.render.cli.line(r, tool) == j_str(items[i], "renders_back")?
+            }
+        }
+
+        let refused = j_get(p, "parse_refused")?
+        assert j_list_len(refused) == 3u64
+        if refused is .List { items } {
+            for i in 0..items.len() {
+                let line = items[i].as_str() ?? ""
+                let res = try axi_toolkit.render.cli.parse(line, "example-axi")
+                assert res.is_err()
+            }
+        }
+    }
+}
+
+test "conformance recovery.json every source line round trips byte for byte" {
+    provide { std.sys.Host } {
+        let p = load_pack("recovery.json")?
+        let sibling = j_str(p, "sibling")?
+        let entries = j_get(p, "entries")?
+        assert j_list_len(entries) == 307u64
+        if entries is .List { items } {
+            for i in 0..items.len() {
+                let e = items[i]
+                let tool = j_str(e, "tool")?
+                let line = j_str(e, "line")?
+                let r = axi_toolkit.render.cli.parse(line, tool)?
+                let want_intent = axi_toolkit.toon.Value.from_json(j_get(e, "intent")?)
+                assert axi_toolkit.toon.Value.equals(r.to_value(), want_intent)
+                assert axi_toolkit.render.cli.line(r, tool) == line
+                assert axi_toolkit.render.prose.sentence(r, tool) == j_str(e, "sentence")?
+                let other = j_get(e, "other")?
+                assert axi_toolkit.render.cli.line(r, sibling) == j_str(other, "line")?
+                assert axi_toolkit.render.prose.sentence(r, sibling) == j_str(other, "sentence")?
+            }
+        }
+    }
+}
+
+priv fn spec_from_json(j: std.json.Value) -> axi_toolkit.envconfig.CredentialSpec fails { NotFound, axi_toolkit.errors.RecoveryError } {
+    let scheme_str = j_str(j, "default_scheme")?
+    let scheme: axi_toolkit.envconfig.Scheme = match scheme_str {
+        "http" => .Http,
+        "https" => .Https,
+        _ => {
+            assert false
+            .Https
+        },
+    }
+    let port: Option<u16> = match (try j.get("default_port")).ok() {
+        .Some(pv) => match pv.as_u64() {
+            .Some(n) => .Some(n.to_u16()),
+            .None => .None,
+        },
+        .None => .None,
+    }
+    let verify = j_recovery(j_get(j, "verify")?)?
+    axi_toolkit.envconfig.CredentialSpec {
+        url_vars: j_strings(j_get(j, "url_vars")?),
+        token_vars: j_strings(j_get(j, "token_vars")?),
+        setup: j_recoveries(j_get(j, "setup")?)?,
+        verify: .Some(move verify),
+        token_recovery: j_recoveries(j_get(j, "token_recovery")?)?,
+        default_scheme: scheme,
+        default_port: port,
+        strip_path_suffix: j_str(j, "strip_path_suffix")?,
+        default_timeout: j_f64(j, "default_timeout")?,
+    }
+}
+
+priv fn env_map_from_json(j: std.json.Value) -> Map<str, str> {
+    let m = Map.new<str, str>()
+    if j is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if values[i].as_str() is .Some(v) {
+                m.insert(keys[i].clone(), move v)
+            }
+        }
+    }
+    m
+}
+
+test "conformance credentials.json" {
+    provide { std.sys.Host, axi_toolkit.redact.Boundary.Live } {
+        let p = load_pack("credentials.json")?
+        let constants = j_get(p, "constants")?
+        assert j_f64(constants, "default_timeout")? == axi_toolkit.envconfig.DEFAULT_TIMEOUT
+        let want_codes: Vec<str> = [
+            axi_toolkit.envconfig.CODE_BAD_TOKEN,
+            axi_toolkit.envconfig.CODE_BAD_URL,
+            axi_toolkit.envconfig.CODE_NOT_CONFIGURED,
+        ]
+        assert str_vec_eq(j_strings(j_get(constants, "error_codes")?), want_codes)
+
+        let total_urls: u64 = 0
+        let total_failures: u64 = 0
+        let total_loads: u64 = 0
+        let total_describes: u64 = 0
+
+        if j_get(p, "tools")? is .Object { keys, values } {
+            for ti in 0..keys.len() {
+                let tool = keys[ti]
+                let t = values[ti]
+                let spec = spec_from_json(j_get(t, "spec")?)?
+
+                if j_get(t, "normalized_urls")? is .List { items } {
+                    total_urls += items.len()
+                    for i in 0..items.len() {
+                        let got = axi_toolkit.envconfig.normalize_base_url(j_str(items[i], "raw")?, spec)?
+                        assert got == j_str(items[i], "expected")?
+                    }
+                }
+
+                if j_get(t, "failures")? is .List { items } {
+                    total_failures += items.len()
+                    for i in 0..items.len() {
+                        let op = j_str(items[i], "operation")?
+                        let err = match op {
+                            "load" => {
+                                let res = try axi_toolkit.envconfig.load_from_map(
+                                    spec,
+                                    env_map_from_json(j_get(items[i], "environ")?),
+                                    .None,
+                                )
+                                match move res {
+                                    .Err(e) => e,
+                                    .Ok(_) => {
+                                        assert false
+                                        axi_toolkit.errors.AxiError.general("unexpected ok")
+                                    },
+                                }
+                            },
+                            "normalize_base_url" => {
+                                let res = try axi_toolkit.envconfig.normalize_base_url(
+                                    j_str(items[i], "raw")?,
+                                    spec,
+                                )
+                                match move res {
+                                    .Err(e) => e,
+                                    .Ok(_) => {
+                                        assert false
+                                        axi_toolkit.errors.AxiError.general("unexpected ok")
+                                    },
+                                }
+                            },
+                            _ => {
+                                assert false
+                                axi_toolkit.errors.AxiError.general("unknown op")
+                            },
+                        }
+                        let want = j_get(items[i], "expected")?
+                        assert err.kind == .Config
+                        assert err.message == j_str(want, "message")?
+                        assert err.code == j_opt_str(want, "code")
+                        let got_recs: Vec<axi_toolkit.toon.Value> = []
+                        for r in err.recovery {
+                            got_recs.push(r.to_value())
+                        }
+                        assert axi_toolkit.toon.Value.equals(
+                            .Array { items: move got_recs },
+                            axi_toolkit.toon.Value.from_json(j_get(want, "recovery")?),
+                        )
+                        assert str_vec_eq(
+                            axi_toolkit.render.cli.lines(err.recovery, tool),
+                            j_strings(j_get(want, "lines")?),
+                        )
+                    }
+                }
+
+                if j_get(t, "loads")? is .List { items } {
+                    total_loads += items.len()
+                    for i in 0..items.len() {
+                        let timeout: Option<f64> = match (try items[i].get("timeout")).ok() {
+                            .Some(tv) => tv.as_f64(),
+                            .None => .None,
+                        }
+                        let got = axi_toolkit.envconfig.load_from_map(
+                            spec,
+                            env_map_from_json(j_get(items[i], "environ")?),
+                            timeout,
+                        )?
+                        let want = j_get(items[i], "expected")?
+                        assert got.base_url == j_str(want, "base_url")?
+                        assert got.token == j_str(want, "token")?
+                        assert got.timeout == j_f64(want, "timeout")?
+                        assert got.url_var == j_str(want, "url_var")?
+                        assert got.token_var == j_str(want, "token_var")?
+                    }
+                }
+
+                if j_get(t, "describes")? is .List { items } {
+                    total_describes += items.len()
+                    for i in 0..items.len() {
+                        let env = env_map_from_json(j_get(items[i], "environ")?)
+                        let d = axi_toolkit.envconfig.describe_environment_from_map(spec, env)
+                        let want = j_get(items[i], "describe_environment")?
+                        assert d.url_var == j_str(want, "url_var")?
+                        assert d.url_set == j_bool(want, "url_set")?
+                        assert d.token_var == j_str(want, "token_var")?
+                        assert d.token_set == j_bool(want, "token_set")?
+                        assert str_vec_eq(
+                            axi_toolkit.envconfig.missing_vars_from_map(spec, env),
+                            j_strings(j_get(items[i], "missing_vars")?),
+                        )
+                    }
+                }
+            }
+        }
+        assert total_urls == 17u64
+        assert total_failures == 22u64
+        assert total_loads == 10u64
+        assert total_describes == 10u64
+    }
+}
+
+/// Map each ECMAScript pattern declared by `conformance/redaction.json` to its Blood shape.
+/// An unknown pattern fails the suite rather than silently skipping.
+priv fn pattern_for(source: str, flags: str) -> axi_toolkit.redact.Pattern {
+    assert flags.contains("i") && flags.contains("u")
+    match source {
+        "([?&](?:token|access_token|authsig)=)[^&\\s\"'<>]+" => axi_toolkit.redact.Pattern.keyed(
+            source,
+            [
+                "?token=",
+                "&token=",
+                "?access_token=",
+                "&access_token=",
+                "?authsig=",
+                "&authsig=",
+            ],
+            1u64,
+            .QueryValue,
+        ),
+        "(X-Plex-Token=)[A-Za-z0-9._~-]{4,}" => axi_toolkit.redact.Pattern.keyed(
+            source,
+            ["X-Plex-Token="],
+            4u64,
+            .Token,
+        ),
+        "([?&]token=)[A-Za-z0-9._~-]{8,}" => axi_toolkit.redact.Pattern.keyed(
+            source,
+            ["?token=", "&token="],
+            8u64,
+            .Token,
+        ),
+        "(X-Plex-Token['\"]?\\s*[:=]\\s*['\"]?)[A-Za-z0-9._~-]{8,}" => axi_toolkit.redact.Pattern.header(
+            source,
+            "X-Plex-Token",
+            8u64,
+            .Token,
+        ),
+        _ => {
+            assert false
+            axi_toolkit.redact.Pattern.keyed(source, [], 1u64, .Token)
+        },
+    }
+}
+
+priv fn build_fragment(pack: std.json.Value, name: str) -> str fails { NotFound } {
+    let frags = j_get(pack, "fragments")?
+    let r = j_get(frags, name)?
+    if (try r.get("join")).ok() is .Some(parts) {
+        return std.text.join(j_strings(parts), "")
+    }
+    let header_bytes = std.bytes.of_str(j_str(r, "header")?)
+    let payload_bytes = std.bytes.of_str(j_str(r, "payload")?)
+    let h = std.enc.base64_str(header_bytes.view_of(), .UrlNoPad)
+    let p = std.enc.base64_str(payload_bytes.view_of(), .UrlNoPad)
+    let sig = j_str(r, "signature")?
+    "$h.$p.$sig"
+}
+
+test "conformance redaction.json" {
+    provide { std.sys.Host } {
+        let p = load_pack("redaction.json")?
+        assert j_str(p, "redacted")? == axi_toolkit.redact.REDACTED
+        assert j_u64(p, "min_secret_length")? == axi_toolkit.redact.MIN_SECRET_LENGTH
+        assert str_vec_eq(
+            j_strings(j_get(p, "order")?),
+            ["literals", "bearer", "registered", "token"],
+        )
+
+        let total_cases: u64 = 0
+        if j_get(p, "tools")? is .Object { keys, values } {
+            for ti in 0..keys.len() {
+                let t = values[ti]
+                let red = axi_toolkit.redact.Redactor.new()
+                if j_get(t, "secrets")? is .List { items } {
+                    for i in 0..items.len() {
+                        red.register_secret(j_str(items[i], "value")?, j_u64(items[i], "min_length")?)
+                    }
+                }
+                if j_get(t, "patterns")? is .List { items } {
+                    for i in 0..items.len() {
+                        let pat = pattern_for(j_str(items[i], "source")?, j_str(items[i], "flags")?)
+                        red.register_pattern(move pat)
+                    }
+                }
+                if j_get(t, "cases")? is .List { items } {
+                    total_cases += items.len()
+                    for i in 0..items.len() {
+                        let input = ""
+                        if j_get(items[i], "input")? is .List { items: pieces } {
+                            for pi in 0..pieces.len() {
+                                match pieces[pi].as_str() {
+                                    .Some(s) => input.push(s),
+                                    .None => {
+                                        let ref_name = j_str(pieces[pi], "ref")?
+                                        input.push(build_fragment(p, ref_name)?)
+                                    },
+                                }
+                            }
+                        }
+                        assert red.redact(input) == j_str(items[i], "expected")?
+                    }
+                }
+            }
+        }
+        assert total_cases == 28u64
+    }
+}

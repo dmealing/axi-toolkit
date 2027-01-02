@@ -1,0 +1,186 @@
+/// Data-driven CLI specifications and parsed argument containers.
+namespace axi_toolkit.cli
+
+/// What a flag's value is, and how it is validated.
+@derive(Eq)
+pub enum FlagKind {
+    Bool
+    Text
+    Uint
+    Choice { words: Vec<str> }
+    Columns { available: Vec<str> }
+}
+
+/// One flag a command (or the whole tool) accepts.
+pub struct FlagSpec {
+    pub name: str
+    pub kind: FlagKind
+    pub placeholder: str = ""
+}
+
+pub fn FlagSpec.bool_flag(name: str) -> FlagSpec {
+    FlagSpec { name: name.clone(), kind: .Bool, placeholder: "" }
+}
+
+pub fn FlagSpec.text_flag(name: str, placeholder: str) -> FlagSpec {
+    FlagSpec { name: name.clone(), kind: .Text, placeholder: placeholder.clone() }
+}
+
+pub fn FlagSpec.uint_flag(name: str) -> FlagSpec {
+    FlagSpec { name: name.clone(), kind: .Uint, placeholder: "<n>" }
+}
+
+pub fn FlagSpec.choice_flag(name: str, move words: Vec<str>) -> FlagSpec {
+    FlagSpec { name: name.clone(), kind: .Choice { words: move words }, placeholder: "" }
+}
+
+pub fn FlagSpec.columns_flag(name: str, move available: Vec<str>) -> FlagSpec {
+    FlagSpec {
+        name: name.clone(),
+        kind: .Columns { available: move available },
+        placeholder: "<a,b,c>",
+    }
+}
+
+/// A command a tool implements.
+pub struct CommandSpec {
+    pub name: str
+    pub aliases: Vec<str> = []
+    pub usage: str
+    pub summary: str = ""
+    pub flags: Vec<FlagSpec> = []
+    pub min_positionals: u64 = 0
+    pub max_positionals: u64 = 0
+    pub examples: Vec<str> = []
+    pub help: Option<str> = .None
+}
+
+pub fn CommandSpec.new(name: str, usage: str) -> CommandSpec {
+    CommandSpec { name: name.clone(), usage: usage.clone() }
+}
+
+pub fn CommandSpec.answers_to(c: CommandSpec, word: str) -> bool {
+    if c.name == word {
+        return true
+    }
+    for a in c.aliases {
+        if a == word {
+            return true
+        }
+    }
+    false
+}
+
+/// Commands the tool knows of and deliberately refuses with `CODE_UNSUPPORTED`.
+pub struct Refusal {
+    pub commands: Vec<str>
+    pub message: str
+    pub suggestion: str
+}
+
+/// A whole tool's surface.
+pub struct AppSpec {
+    pub bin: str
+    pub version: str
+    pub noun: Option<str> = .None
+    pub summary: str = ""
+    pub epilog: str = ""
+    pub commands: Vec<CommandSpec> = []
+    pub globals: Vec<FlagSpec> = []
+    pub refusal: Option<Refusal> = .None
+    pub help: Option<str> = .None
+}
+
+pub fn AppSpec.find_index(spec: AppSpec, word: str) -> Option<u64> {
+    for i in 0..spec.commands.len() {
+        if spec.commands[i].answers_to(word) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// One parsed flag value.
+@derive(Eq)
+pub enum FlagValue {
+    Bool { value: bool }
+    Text { value: str }
+    Uint { value: u64 }
+    Choice { value: str }
+    Columns { values: Vec<str> }
+}
+
+pub struct FlagEntry {
+    pub name: str
+    pub value: FlagValue
+}
+
+/// Result of parsing flags and positional arguments.
+pub struct Parsed {
+    pub flags: Vec<FlagEntry> = []
+    pub positionals: Vec<str> = []
+}
+
+pub fn Parsed.new() -> Parsed {
+    Parsed {}
+}
+
+pub fn Parsed.bool_val(p: Parsed, name: str) -> bool {
+    for f in p.flags {
+        if f.name == name {
+            if f.value is .Bool { value: true } {
+                return true
+            }
+        }
+    }
+    false
+}
+
+pub fn Parsed.text_val(p: Parsed, name: str) -> Option<str> {
+    for f in p.flags {
+        if f.name == name {
+            match f.value {
+                .Text { value } => return .Some(value.clone()),
+                .Choice { value } => return .Some(value.clone()),
+                _ => return .None,
+            }
+        }
+    }
+    .None
+}
+
+pub fn Parsed.uint_val(p: Parsed, name: str) -> Option<u64> {
+    for f in p.flags {
+        if f.name == name {
+            if f.value is .Uint { value } {
+                return .Some(value)
+            }
+            return .None
+        }
+    }
+    .None
+}
+
+pub fn Parsed.columns_val(p: Parsed, name: str) -> Vec<str> {
+    for f in p.flags {
+        if f.name == name {
+            if f.value is .Columns { values } {
+                let out: Vec<str> = []
+                for v in values {
+                    out.push(v.clone())
+                }
+                return out
+            }
+            return []
+        }
+    }
+    []
+}
+
+pub fn Parsed.positional(p: Parsed, i: u64) -> Option<str> {
+    if i < p.positionals.len() {
+        .Some(p.positionals[i].clone())
+    } else {
+        .None
+    }
+}
